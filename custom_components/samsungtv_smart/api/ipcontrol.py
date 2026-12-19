@@ -32,11 +32,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from enum import StrEnum
 from hashlib import sha256
 import http.client
 import json
 import logging
+import re
 import ssl
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -51,6 +54,25 @@ _LOGGER = logging.getLogger(__name__)
 # the color-tone select trample each other. Keyed by host so multiple TVs stay
 # independent. Created lazily on the running loop.
 _HOST_LOCKS: dict[str, _HostGate] = {}
+
+# Per-endpoint circuit breaker for background reads (#409). The gate above
+# serializes every call to a TV, so when the TV stops answering without
+# refusing — a set shutting down still accepts the TCP connection but never
+# completes the TLS handshake or the reply — every call queued behind the first
+# one spends its own CMD_TIMEOUT. Measured on a 2018 UE82NU8005 going into
+# standby: a speaker read, an Art Mode read and a volume read timed out one
+# after another and the media player update took 11 s, every 30 s for four
+# minutes. So a failure that cost time marks the endpoint unreachable for a
+# short while, and the background reads that follow fail at once instead of
+# timing out in turn. Writes, pairing and user-initiated calls
+# (priority_requests) always go to the wire, and any answer at all clears the
+# mark. A refused connection costs nothing and leaves the breaker alone, so a
+# TV that is merely off does not delay its own wake-up.
+_UNREACHABLE_UNTIL: dict[tuple[str, int], float] = {}
+# Seconds a failed call must have taken to open the breaker.
+_SLOW_FAILURE = 1.0
+# Seconds background reads are short-circuited after such a failure.
+_UNREACHABLE_BACKOFF = 10.0
 
 # Set for the duration of a user-initiated operation (see priority_requests).
 # Every IP Control call made inside it jumps ahead of the background polls
@@ -234,6 +256,16 @@ SPEAKER_SELECT_OPTIONS = ("Internal", "External", "AudioOut/Optical")
 LIST_RESULT_KEY = "_list_result"
 
 CMD_TIMEOUT = 5  # seconds for normal commands
+# How long an accepted powerOff gets to show up before a caller falls back to
+# another power-off path (#461). A 2023 32" Frame (QN32LS03C) took ~2.3 s to
+# reach standby: go_to_standby and REST PowerState=standby came 0.8-1 s after
+# the old 0.5 s window had closed, and the KEY_POWER fallback, sent into that
+# transition, woke the TV back up in 3 power-offs out of 4.
+POWER_OFF_CONFIRM_WINDOW = 5.0
+POWER_OFF_POLL_INTERVAL = 0.5
+# A TV entering standby may stop answering: keep each read-back short so one
+# unanswered read does not stretch the window by a full CMD_TIMEOUT.
+POWER_OFF_POLL_TIMEOUT = 2
 PAIR_TIMEOUT = 30  # seconds: pairing waits for the on-screen acceptance
 
 
@@ -267,11 +299,38 @@ ERROR_PARSE_STALE_TOKEN = -32700
 # accept them. Not a transport or pairing problem: retrying after switching
 # picture mode succeeds.
 ERROR_SERVER = -32002
-# Methods whose -32002 genuinely means "the current picture mode forbids this
-# write". Reads (notably getTVStates) return the same code for unrelated
-# reasons, so the picture-mode advice must not be attached to them.
+# The TV's server-error family, decoded from the live mde IP Control library
+# (T-PTMDDEUC / Tizen 9 — see notes/T-PTMDDEUC/IPCONTROL_LIVE.md). They all
+# carry message "Server error"; the data string is the real reason:
+#   -32000 "Unknown"            -32001 "Not supported model"
+#   -32002 "Failed"             -32003 "Invalid operation"
+#   -32004 "No support for batch request"
+# -32001 is a permanent model-capability verdict (latch it). -32000/-32002/
+# -32003 are state-dependent — an expert-picture write in a mode that drives
+# it automatically, or a volume read while audio is on an external speaker
+# output (directVolumeControl answers -32003 there) — so they are retryable
+# once the state changes, not a missing capability.
+ERROR_UNKNOWN = -32000
+ERROR_NOT_SUPPORTED_MODEL = -32001
+ERROR_INVALID_OPERATION = -32003
+ERROR_NO_BATCH = -32004
+# The server-error codes that mean "refused in the current state"; handled
+# like a mode lock (retry once the state changes), unlike -32001.
+SERVER_STATE_CODES = frozenset({ERROR_UNKNOWN, ERROR_SERVER, ERROR_INVALID_OPERATION})
+# Methods whose server-state error genuinely means "the current picture mode
+# forbids this write". Reads (notably getTVStates) return the same family for
+# unrelated reasons, so the picture-mode advice must not be attached to them.
 PICTURE_WRITE_METHODS = frozenset(
     {
+        "applyPictureSettingsControl",
+        "autoHDRRemasteringControl",
+        "autoMotionPlusControl",
+        "brightnessOptimizationControl",
+        "contrastEnhancerControl",
+        "gamma.BT1886Control",
+        "HDRToneMappingControl",
+        "motionLightingControl",
+        "peakBrightnessControl",
         "backlightControl",
         "brightnessControl",
         "colorControl",
@@ -296,9 +355,18 @@ ERROR_METHOD_NOT_FOUND = -32601
 # the flag on exit); a persistent one means the flag has wedged "on".
 ART_DESYNC_THRESHOLD = 2
 
+# getTVStates.pictureMode ids the TV generates instead of a named mode (the
+# home screen, apps, AI Customisation). Same pattern as picture_mode_keys.py,
+# repeated here so this module keeps importing on its own.
+_GENERATED_PICTURE_MODE = re.compile(r"^Gen_\d+")
+
 
 class SamsungIPControlError(Exception):
     """Base error for IP Control communication failures."""
+
+    # The JSON-RPC error code, where the caller has to tell two codes of the
+    # same exception class apart (-32601 and -32001 are both "unsupported").
+    code: int | None = None
 
 
 class SamsungIPControlAuthError(SamsungIPControlError):
@@ -390,9 +458,9 @@ class SamsungIPControl:
         self._token = token
         return token
 
-    async def async_get_power_state(self) -> str:
+    async def async_get_power_state(self, *, timeout: int = CMD_TIMEOUT) -> str:
         """Return 'powerOn' or 'powerOff'. A TV in Art Mode reports 'powerOn'."""
-        result = await self._async_request("powerControl")
+        result = await self._async_request("powerControl", timeout=timeout)
         return result.get("power", "unknown")
 
     async def async_power_on(self) -> str:
@@ -442,6 +510,10 @@ class SamsungIPControl:
         short-circuits to ``False``. Art Mode itself reports ``powerOn``.
         ``power_state`` is a powerControl answer the caller has just read, to
         save asking again.
+
+        A generated ``Gen_<n>`` pictureMode is not counted as a disagreement
+        before ``pictureModeControl`` has been asked: see
+        :meth:`async_generated_mode_is_art`.
         """
         if power_state is None:
             power_state = await self.async_get_power_state()
@@ -469,6 +541,14 @@ class SamsungIPControl:
         flag_on = art_flag == "artModeOn"
 
         if flag_on and panel_art is False:
+            settled = await self.async_generated_mode_is_art(
+                picture_mode, art_flag=art_flag
+            )
+            if settled is True:
+                # The flag is right and the getTVStates snapshot is stale
+                # (#447): not a desync, so it must not count as one.
+                self._art_desync_count = 0
+                return True
             # Flag says art, panel says a real input. Tolerate a brief lag;
             # escalate to the panel only once it persists.
             self._art_desync_count += 1
@@ -485,6 +565,66 @@ class SamsungIPControl:
 
         self._art_desync_count = 0
         return flag_on
+
+    async def async_generated_mode_is_art(
+        self, picture_mode: Any, *, art_flag: str | None = None
+    ) -> bool | None:
+        """Settle a ``Gen_<n>`` pictureMode read while the art flag is on.
+
+        getTVStates.pictureMode can stay on a generated id (``Gen_327705``,
+        the home screen code) after the Frame has gone back to art, while
+        ``artModeControl`` correctly says ``artModeOn`` (#447, QE43LS03FAUXXH).
+        ``pictureModeControl`` tells the two cases apart. It sits in the
+        none-ambient dispatch map, so with art on the panel it answers
+        ``-32601`` (or ``"Ambient"``, seen for minutes after a wake from
+        standby into art), and on the real home screen or in an app it
+        answers the same ``Gen_<n>`` id as getTVStates.
+
+        Returns ``True`` when art is on the panel, ``False`` when
+        ``pictureModeControl`` reports a real mode, and ``None`` when there is
+        nothing to settle or no answer to settle it on: ``picture_mode`` is
+        not a generated id, the flag is not ``artModeOn``, or the request
+        failed some other way. ``None`` leaves the caller on its usual path.
+
+        ``art_flag`` is an artModeControl answer the caller has just read, to
+        save asking again. Any error reading the flag here gives ``None``: a
+        ``-32601`` from artModeControl means the TV has no art-mode getter.
+        The ``-32601`` that settles the case comes from pictureModeControl and
+        describes what is on screen, not the model, so nothing is recorded as
+        unsupported.
+        """
+        if not isinstance(picture_mode, str):
+            return None
+        if not _GENERATED_PICTURE_MODE.match(picture_mode):
+            return None
+        if art_flag is None:
+            # Its own try: a -32601 from artModeControl means the TV has no
+            # art-mode getter (non-Frames, some Frames), not art on the panel.
+            # Only pictureModeControl's -32601 says that.
+            try:
+                result = await self._async_request("artModeControl")
+            except SamsungIPControlError:
+                return None
+            art_flag = result.get("artMode")
+        if art_flag != "artModeOn":
+            return None
+        try:
+            result = await self._async_request("pictureModeControl")
+        except SamsungIPControlUnsupportedError as ex:
+            if ex.code != ERROR_METHOD_NOT_FOUND:
+                return None
+            _LOGGER.debug(
+                "IP Control art-mode: getTVStates pictureMode='%s' but the flag "
+                "is on and pictureModeControl is refused — art is on the panel",
+                picture_mode,
+            )
+            return True
+        except SamsungIPControlError:
+            return None
+        value = result.get("pictureMode")
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip() == "Ambient"
 
     async def async_set_art_mode_on(self) -> None:
         """Switch the TV to Art Mode."""
@@ -525,6 +665,18 @@ class SamsungIPControl:
             raise SamsungIPControlError(
                 f"invalid backlight response: {result!r}"
             ) from ex
+
+    async def async_get_setting(self, method: str, param: str) -> Any:
+        """Read one ``<x>Control`` value (getter: the method with no params)."""
+        result = await self._async_request(method)
+        if param not in result:
+            raise SamsungIPControlError(f"no {param} in {method} response: {result!r}")
+        return result[param]
+
+    async def async_set_setting(self, method: str, param: str, value: Any) -> Any:
+        """Write one ``<x>Control`` value and return what the TV echoes."""
+        result = await self._async_request(method, {param: value})
+        return result.get(param, value)
 
     async def async_get_color_tone(self) -> str:
         """Return the current picture color tone."""
@@ -819,6 +971,12 @@ class SamsungIPControl:
         without this a write guard reads art-on for a dark panel and refuses to
         wake it — the panel never comes back into art. Art Mode itself reports
         ``powerOn``, so this only filters a genuinely powered-off TV.
+
+        A generated ``Gen_<n>`` id can be a stale snapshot with art on screen
+        (#447), so it is settled with :meth:`async_generated_mode_is_art`
+        first. That reads the flag, but never trusts it alone: a wedged flag
+        over a real home screen gets a real mode from ``pictureModeControl``
+        and still reads as not art.
         """
         if await self.async_get_power_state() == "powerOff":
             return None
@@ -826,6 +984,8 @@ class SamsungIPControl:
         mode = states.get("pictureMode")
         if not isinstance(mode, str) or not mode:
             return None
+        if await self.async_generated_mode_is_art(mode) is True:
+            return True
         return mode == "Ambient"
 
     async def async_get_tv_states(self) -> dict[str, Any]:
@@ -896,6 +1056,8 @@ class SamsungIPControl:
         read_only = (
             method in _SHAREABLE_READ_METHODS and params is None and include_token
         )
+        # Only background reads are short-circuited: see _UNREACHABLE_UNTIL.
+        breaker_applies = params is None and include_token and not priority
 
         async def request(
             flight: _SharedRead | None = None,
@@ -906,9 +1068,23 @@ class SamsungIPControl:
                     if (self._port, self._token) != expected_context:
                         raise _ReadContextChanged
                     flight.started = True
-                return await self._hass.async_add_executor_job(
-                    self._sync_request, method, params, include_token, timeout
-                )
+                if breaker_applies:
+                    self._raise_if_unreachable()
+                started = time.monotonic()
+                try:
+                    result = await self._hass.async_add_executor_job(
+                        self._sync_request, method, params, include_token, timeout
+                    )
+                except SamsungIPControlTransportError:
+                    if include_token:
+                        self._note_transport_failure(time.monotonic() - started)
+                    raise
+                except SamsungIPControlError:
+                    # The TV answered, even if only with an error.
+                    _UNREACHABLE_UNTIL.pop((self._host, self._port), None)
+                    raise
+                _UNREACHABLE_UNTIL.pop((self._host, self._port), None)
+                return result
 
         if read_only and not priority:
             # A write separates queued reads so replies cannot predate the command.
@@ -936,6 +1112,38 @@ class SamsungIPControl:
         if not read_only:
             gate._read_generation += 1
         return await request()
+
+    def _raise_if_unreachable(self) -> None:
+        """Fail at once while the endpoint is marked unreachable (#409)."""
+        until = _UNREACHABLE_UNTIL.get((self._host, self._port))
+        if until is None:
+            return
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            # Expired: this call is the probe.
+            _UNREACHABLE_UNTIL.pop((self._host, self._port), None)
+            return
+        raise SamsungIPControlTransportError(
+            f"transport failure talking to {self._host}:{self._port}: skipped, "
+            f"the TV stopped answering moments ago (next attempt in "
+            f"{remaining:.0f}s)"
+        )
+
+    def _note_transport_failure(self, elapsed: float) -> None:
+        """Open the breaker after a failure that cost time."""
+        if elapsed < _SLOW_FAILURE:
+            return
+        key = (self._host, self._port)
+        if key not in _UNREACHABLE_UNTIL:
+            _LOGGER.debug(
+                "IP Control: %s:%s did not answer within %.1fs; background "
+                "reads will skip it for %.0fs",
+                self._host,
+                self._port,
+                elapsed,
+                _UNREACHABLE_BACKOFF,
+            )
+        _UNREACHABLE_UNTIL[key] = time.monotonic() + _UNREACHABLE_BACKOFF
 
     def _build_ssl_context(self, legacy: bool) -> ssl.SSLContext:
         """Build the SSL context for talking to the TV.
@@ -1022,11 +1230,22 @@ class SamsungIPControl:
                 raise SamsungIPControlAuthError(
                     f"token rejected (code {code}): {message} — re-pair required"
                 )
-            if code == ERROR_SERVER:
-                # The picture-mode explanation only applies to the expert
-                # picture WRITES it was written for. getTVStates also returns
-                # -32002 occasionally, and telling someone to change picture
-                # mode to fix a state READ sends them nowhere.
+            if code == ERROR_NOT_SUPPORTED_MODEL:
+                # -32001 "Not supported model": a definitive capability verdict,
+                # unlike the ambiguous -32601 below, so it is safe to latch.
+                unsupported = SamsungIPControlUnsupportedError(
+                    f"TV returned error {code}: {message} — this control is not "
+                    "supported on this model"
+                )
+                unsupported.code = code
+                raise unsupported
+            if code in SERVER_STATE_CODES:
+                # -32000/-32002/-32003: refused in the current state. The
+                # picture-mode explanation only applies to the expert picture
+                # WRITES it was written for; reads (notably getTVStates) and a
+                # volume read on an external speaker output return the same
+                # family for unrelated reasons, so the picture-mode advice must
+                # not be attached to them.
                 if method in PICTURE_WRITE_METHODS:
                     raise SamsungIPControlModeLockedError(
                         f"{method} returned error {code}: {message} — the "
@@ -1039,11 +1258,13 @@ class SamsungIPControl:
                     "refused it in its current state; usually transient"
                 )
             if code == ERROR_METHOD_NOT_FOUND:
-                raise SamsungIPControlUnsupportedError(
+                unsupported = SamsungIPControlUnsupportedError(
                     f"TV returned error {code}: {message} — this method is not "
                     "available right now (it may not exist on this model, or the "
                     "TV may be in Art Mode)"
                 )
+                unsupported.code = code
+                raise unsupported
             raise SamsungIPControlError(f"TV returned error {code}: {message}")
 
         result = data.get("result")
@@ -1108,3 +1329,75 @@ class SamsungIPControl:
         # returns or raises, so reaching here means both attempts somehow fell
         # through without raising — treat as a generic error rather than crash.
         raise SamsungIPControlError("IP Control request failed after retry")
+
+
+class PowerOffResult(StrEnum):
+    """How an accepted IP Control powerOff ended (#461, #542)."""
+
+    # powerControl read powerOff, or the TV announced go_to_standby.
+    OFF = "off"
+    # The last read-back of the window clearly said powerOn: the power-off
+    # really failed, so any other power-off path is warranted.
+    STILL_ON = "still_on"
+    # The last read-back went unanswered, or answered something other than
+    # powerOn. A TV on its way to standby stops answering, so this most likely
+    # is a standby: a KEY_POWER fallback would switch it back on.
+    UNKNOWN = "unknown"
+
+
+async def async_power_off(
+    client: SamsungIPControl,
+    *,
+    standby_announced: Callable[[], bool] | None = None,
+) -> PowerOffResult:
+    """Send powerOff and wait for the TV to reach standby (#461).
+
+    OFF once powerControl reads ``powerOff``, or once ``standby_announced()``
+    says the TV announced its standby since the command (the Art channel's
+    go_to_standby). When neither happened within POWER_OFF_CONFIRM_WINDOW,
+    the last read-back decides: STILL_ON if it clearly said powerOn, UNKNOWN
+    otherwise. Only STILL_ON justifies a KEY_POWER fallback (#542). Raises
+    when the powerOff itself fails — nothing was accepted, so falling back at
+    once is safe.
+
+    A read-back that fails during the wait is not a reason to fall back: a TV
+    on its way to standby may stop answering, and the fallback (KEY_POWER on a
+    Frame) is exactly what wakes it back up. The token being rejected is
+    still raised.
+
+    User-initiated: runs inside priority_requests, so the read-backs overtake
+    queued background polls and are not short-circuited by the endpoint
+    breaker.
+    """
+    with priority_requests():
+        await client.async_power_off()
+        deadline = time.monotonic() + POWER_OFF_CONFIRM_WINDOW
+        while True:
+            still_on = False
+            try:
+                state = await client.async_get_power_state(
+                    timeout=POWER_OFF_POLL_TIMEOUT
+                )
+            except SamsungIPControlAuthError:
+                raise
+            except SamsungIPControlError as ex:
+                _LOGGER.debug("IP Control power-off read-back failed: %s", ex)
+            else:
+                if state == "powerOff":
+                    return PowerOffResult.OFF
+                still_on = state == "powerOn"
+            if standby_announced is not None and standby_announced():
+                return PowerOffResult.OFF
+            if time.monotonic() >= deadline:
+                return PowerOffResult.STILL_ON if still_on else PowerOffResult.UNKNOWN
+            await asyncio.sleep(POWER_OFF_POLL_INTERVAL)
+
+
+async def async_power_off_confirmed(
+    client: SamsungIPControl,
+    *,
+    standby_announced: Callable[[], bool] | None = None,
+) -> bool:
+    """Send powerOff; True only once standby is confirmed (see async_power_off)."""
+    result = await async_power_off(client, standby_announced=standby_announced)
+    return result is PowerOffResult.OFF

@@ -29,7 +29,7 @@ from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -50,12 +50,15 @@ from .const import (
     CONF_WS_NAME,
     DATA_ART_API,
     DATA_CFG,
+    DATA_PICTURE_MODE_SETTLE,
     DEFAULT_PORT,
     DOMAIN,
     WS_PREFIX,
     ip_control_port,
 )
 from .coordinator_entity import ChangedCoordinatorEntity
+from .ip_settings import IP_NUMBERS, IPSettingEntity
+from .shared_ip import PictureModeSettle
 from .token_notify import METHOD_IP_CONTROL, clear_token_problem, notify_token_problem
 
 _LOGGER = logging.getLogger(__name__)
@@ -114,19 +117,40 @@ async def async_setup_entry(
     device_name = config.get(CONF_NAME) or entry.title or host
 
     if _ip_control_active(entry):
+        # The backlight and the five picture sliders are kept per picture
+        # mode, so both read again when the reported mode changes.
+        picture_mode = PictureModeSettle(hass, entry.entry_id)
+        entry_data = hass.data[DOMAIN][entry.entry_id]
+        entry_data[DATA_PICTURE_MODE_SETTLE] = picture_mode
+
+        def _unload_picture_mode() -> None:
+            picture_mode.close()
+            entry_data.pop(DATA_PICTURE_MODE_SETTLE, None)
+
+        entry.async_on_unload(_unload_picture_mode)
         # Backlight self-polls (single value, its own <field>Control getter that
         # works on all models); add it with update-before-add.
         async_add_entities(
             [
                 SamsungTVIPControlBacklightNumber(
-                    hass, entry, host, device_name, device_unique_id
+                    hass, entry, host, device_name, device_unique_id, picture_mode
                 )
             ],
             True,
         )
+        # Expert picture numbers (disabled by default; see ip_settings.py).
+        async_add_entities(
+            [
+                SamsungTVIPSettingNumber(
+                    hass, entry, host, device_name, device_unique_id, setting
+                )
+                for setting in IP_NUMBERS
+            ],
+            False,
+        )
         # The five expert picture sliders share one getVideoStates coordinator
         # so they never open concurrent connections to port 1516.
-        video_coordinator = IPControlVideoCoordinator(hass, entry, host)
+        video_coordinator = IPControlVideoCoordinator(hass, entry, host, picture_mode)
         async_add_entities(
             SamsungTVIPControlPictureNumber(
                 video_coordinator, entry, host, device_name, device_unique_id, setting
@@ -213,6 +237,7 @@ class SamsungTVIPControlBacklightNumber(NumberEntity):
         host: str,
         device_name: str,
         device_unique_id: str,
+        picture_mode: PictureModeSettle | None = None,
     ) -> None:
         """Initialize the IP Control backlight number."""
         self.hass = hass
@@ -223,9 +248,42 @@ class SamsungTVIPControlBacklightNumber(NumberEntity):
         self._ip_control: SamsungIPControl | None = None
         self._ip_control_token: str | None = None
         self._attr_unique_id = f"{device_unique_id}_ip_control_backlight"
-        self._attr_name = "Backlight"
+        self._attr_translation_key = "ip_backlight"
         self._attr_native_value: float | None = None
         self._attr_available = False
+        self._picture_mode = picture_mode
+        self._unsub_picture_mode: CALLBACK_TYPE | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Read again when the TV has settled in another picture mode.
+
+        The TV keeps a backlight per picture mode, and separately for SDR and
+        HDR. Measured on a 2023 S90C (QE65S90C) with an HDR source: Eco 28,
+        Movie 36, Filmmaker 50, Standard 6, Dynamic 50. Left to the platform's
+        30 s poll alone, the number showed 50 after a switch to Standard while
+        the TV was at 6. The shared state poll reports the switch, HDR suffix
+        included, within its own interval (10 s by default).
+        """
+        await super().async_added_to_hass()
+        if self._picture_mode is not None:
+            self._unsub_picture_mode = self._picture_mode.add_listener(
+                self._picture_mode_settled
+            )
+            self._picture_mode.bind()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop following the picture mode."""
+        await super().async_will_remove_from_hass()
+        if self._unsub_picture_mode is not None:
+            self._unsub_picture_mode()
+            self._unsub_picture_mode = None
+
+    @callback
+    def _picture_mode_settled(self) -> None:
+        """Read the new mode's backlight through the ordinary update path."""
+        if self.hass is None or self.entity_id is None:
+            return
+        self.async_schedule_update_ha_state(True)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -293,6 +351,10 @@ class SamsungTVIPControlBacklightNumber(NumberEntity):
             ) from ex
 
         clear_token_problem(self.hass, self._entry_id, METHOD_IP_CONTROL)
+        if self._picture_mode is not None:
+            # The echo is the value just set; a read in the next few seconds
+            # can still be another variant's, so none is used until then.
+            self._picture_mode.hold()
         self.async_write_ha_state()
 
     async def async_update(self) -> None:
@@ -317,6 +379,17 @@ class SamsungTVIPControlBacklightNumber(NumberEntity):
         if client is None:
             self._mark_unavailable()
             return
+
+        if self._picture_mode is not None:
+            if self._unsub_picture_mode is not None:
+                # The shared state poll may have been created after this entity.
+                self._picture_mode.bind()
+            if self._picture_mode.settling and self._attr_available:
+                # Right after a picture mode switch or a write the TV can
+                # answer with another variant's backlight (see
+                # PICTURE_MODE_SETTLE). Keep the value shown; the read due at
+                # the end of the settle time, or the next poll, replaces it.
+                return
 
         try:
             self._attr_native_value = await client.async_get_backlight()
@@ -413,6 +486,7 @@ class IPControlVideoCoordinator(DataUpdateCoordinator):
         hass: HomeAssistant,
         entry: ConfigEntry,
         host: str,
+        picture_mode: PictureModeSettle | None = None,
     ) -> None:
         """Initialize the video-state coordinator."""
         super().__init__(
@@ -430,6 +504,20 @@ class IPControlVideoCoordinator(DataUpdateCoordinator):
         # and a slider sitting "unavailable" gave no way to tell whether the TV
         # omitted the field or returned it empty (#206).
         self._logged_fields: tuple[str, ...] | None = None
+        # These five values are kept per picture mode, like the backlight, so
+        # the snapshot is taken again once the TV has settled in a new mode
+        # instead of showing the previous mode's values until the next poll.
+        self._picture_mode = picture_mode
+        if picture_mode is not None:
+            picture_mode.add_listener(self._picture_mode_settled)
+
+    @callback
+    def _picture_mode_settled(self) -> None:
+        """Take a fresh snapshot for the new picture mode."""
+        self.hass.async_create_background_task(
+            self.async_request_refresh(),
+            f"ip_control_video_picture_mode_refresh_{self._entry.entry_id}",
+        )
 
     def _device_title(self) -> str:
         entry = self.hass.config_entries.async_get_entry(self._entry.entry_id)
@@ -464,6 +552,13 @@ class IPControlVideoCoordinator(DataUpdateCoordinator):
         client = self.get_ip_control()
         if client is None:
             raise UpdateFailed("IP Control is not paired or is disabled")
+        if self._picture_mode is not None:
+            # The shared state poll may have been created after this one.
+            self._picture_mode.bind()
+            if self._picture_mode.settling and self.data:
+                # Mid-switch: keep the snapshot; the refresh due at the end of
+                # the settle time replaces it.
+                return self.data
         try:
             data = await client.async_get_video_states()
         except SamsungIPControlAuthError as ex:
@@ -541,7 +636,7 @@ class SamsungTVIPControlPictureNumber(ChangedCoordinatorEntity, NumberEntity):
         self._device_unique_id = device_unique_id
         self._setting = setting
         self._attr_unique_id = f"{device_unique_id}_ip_control_{setting.key}"
-        self._attr_name = setting.name
+        self._attr_translation_key = f"ip_{setting.key}"
         self._attr_icon = setting.icon
         self._attr_native_min_value = setting.min_value
         self._attr_native_max_value = setting.max_value
@@ -856,7 +951,7 @@ class SamsungTVArtBrightnessNumber(SamsungTVArtNumberBase):
     def __init__(self, hass, entry, art_api, device_name, device_unique_id):
         super().__init__(hass, entry, art_api, device_name, device_unique_id)
         self._attr_unique_id = f"{device_unique_id}_art_brightness"
-        self._attr_name = "Art Mode Brightness"
+        self._attr_translation_key = "art_brightness"
 
     async def async_set_native_value(self, value: float) -> None:
         """Set brightness on the TV.
@@ -874,11 +969,20 @@ class SamsungTVArtBrightnessNumber(SamsungTVArtNumberBase):
                 ui_brightness,
                 tv_brightness,
             )
-            await self._art_api.set_brightness(tv_brightness)
+            if not await self._art_api.set_brightness(tv_brightness):
+                # set_brightness is False when the TV never confirmed (a silent
+                # channel or its cooldown): keep the old value rather than show
+                # a brightness the TV never took (#401).
+                raise HomeAssistantError(
+                    "The TV did not confirm the Art Mode brightness change."
+                )
             self._attr_native_value = ui_brightness
             self.async_write_ha_state()
+        except HomeAssistantError:
+            raise
         except Exception as ex:
             _LOGGER.error("Error setting art mode brightness: %s", ex)
+            raise HomeAssistantError(f"Error setting Art Mode brightness: {ex}") from ex
 
     async def async_update(self) -> None:
         """Read current brightness from TV (TV scale 1-10) and convert to 0-100."""
@@ -913,18 +1017,29 @@ class SamsungTVArtColorTemperatureNumber(SamsungTVArtNumberBase):
     def __init__(self, hass, entry, art_api, device_name, device_unique_id):
         super().__init__(hass, entry, art_api, device_name, device_unique_id)
         self._attr_unique_id = f"{device_unique_id}_art_color_temperature"
-        self._attr_name = "Art Mode Color Temperature"
+        self._attr_translation_key = "art_color_temperature"
 
     async def async_set_native_value(self, value: float) -> None:
         """Set color temperature on the TV (-5 to +5)."""
         ct_value = int(value)
         try:
             _LOGGER.debug("Frame Art: Setting color temperature to %d", ct_value)
-            await self._art_api.set_color_temperature(ct_value)
+            if not await self._art_api.set_color_temperature(ct_value):
+                # False when the TV never confirmed (a silent channel or its
+                # cooldown): keep the old value rather than show one the TV
+                # never took (#401).
+                raise HomeAssistantError(
+                    "The TV did not confirm the Art Mode colour-temperature change."
+                )
             self._attr_native_value = ct_value
             self.async_write_ha_state()
+        except HomeAssistantError:
+            raise
         except Exception as ex:
             _LOGGER.error("Error setting art mode color temperature: %s", ex)
+            raise HomeAssistantError(
+                f"Error setting Art Mode colour temperature: {ex}"
+            ) from ex
 
     async def async_update(self) -> None:
         """Read current color temperature from TV."""
@@ -940,3 +1055,32 @@ class SamsungTVArtColorTemperatureNumber(SamsungTVArtNumberBase):
                     self._attr_native_value = int(tv_value)
         except Exception as ex:
             _LOGGER.debug("Could not refresh art mode color temperature: %s", ex)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# IP Control expert picture numbers (ip_settings.py)
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class SamsungTVIPSettingNumber(IPSettingEntity, NumberEntity):
+    """An IP Control integer setting (gamma BT.1886 offset)."""
+
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_step = 1
+
+    def __init__(self, *args, **kwargs) -> None:
+        """Initialize the number."""
+        super().__init__(*args, **kwargs)
+        self._attr_native_min_value = self._setting.min_value
+        self._attr_native_max_value = self._setting.max_value
+        self._attr_native_value = None
+
+    def _apply(self, value) -> None:
+        try:
+            self._attr_native_value = int(value) if value is not None else None
+        except (TypeError, ValueError):
+            self._attr_native_value = None
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Send the value to the TV."""
+        await self._async_write(int(round(value)))

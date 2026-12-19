@@ -36,6 +36,60 @@ from . import _image_prep
 _LOGGER = logging.getLogger(__name__)
 
 
+def parse_matte_options(
+    matte_types: list | None, matte_colors: list | None
+) -> tuple[list[str], list[str]]:
+    """Extract deduplicated, lower-cased matte type and color option lists.
+
+    Modern Frame TVs return separate ``matte_type`` and ``color`` lists.
+    Older models (e.g. 2018 LS03N) return combined ``{"matte_id": "type_color"}``
+    entries in ``matte_types`` with an empty ``matte_colors`` list.
+    """
+    types: list[str] = []
+    colors: list[str] = []
+    seen_types: set[str] = set()
+    seen_colors: set[str] = set()
+
+    def _add(target: list[str], seen: set[str], value: str) -> None:
+        v = value.strip().lower()
+        if v and v not in seen:
+            seen.add(v)
+            target.append(v)
+
+    for entry in matte_types or []:
+        if isinstance(entry, dict):
+            if entry.get("matte_type"):
+                _add(types, seen_types, str(entry["matte_type"]))
+            elif entry.get("matte_id"):
+                mid = str(entry["matte_id"]).strip().lower()
+                if "_" in mid:
+                    t, c = mid.rsplit("_", 1)
+                    _add(types, seen_types, t)
+                    _add(colors, seen_colors, c)
+                else:
+                    _add(types, seen_types, mid)
+        elif isinstance(entry, str) and entry.strip():
+            s = entry.strip().lower()
+            if "_" in s and not matte_colors:
+                t, c = s.rsplit("_", 1)
+                _add(types, seen_types, t)
+                _add(colors, seen_colors, c)
+            else:
+                _add(types, seen_types, s)
+
+    for entry in matte_colors or []:
+        if isinstance(entry, dict):
+            val = (
+                entry.get("color") or entry.get("matte_color") or entry.get("matte_id")
+            )
+        else:
+            val = entry
+        if isinstance(val, str) and val.strip():
+            _add(colors, seen_colors, val)
+
+    return types, colors
+
+
 def _map_format_to_wire(pil_format: str | None) -> str | None:
     """Map a PIL image format to the Samsung wire file_type."""
     if not pil_format:
@@ -68,6 +122,43 @@ def _detect_wire_type(data: bytes, hint: str | None = None) -> str:
         pass
     normalized = (hint or "png").lower()
     return "jpg" if normalized in ("jpg", "jpeg", "mpo") else normalized
+
+
+def slideshow_category_id(category: int | str) -> str:
+    """Return the Art-app category_id string for a slideshow source.
+
+    ``category`` is either the short My Collection number the services have
+    always taken (2 = My Photos, 4 = Favourites, 8 = purchased/Store) or a
+    full Art-app category id passed through untouched — e.g. an Art Store
+    collection such as ``STORE22_C0013`` (the TV's ``set_slideshow_status``
+    takes ``category_id`` + ``sub_category_id`` for those; see
+    notes/QN55LS03FAFXZA/ART_MODE_DECOMPILED.md, "Slideshow Commands").
+
+    Numbers are zero-padded to four digits, so 10+ no longer becomes
+    ``MY-C00010``.
+    """
+    if isinstance(category, int) or str(category).strip().isdigit():
+        return f"MY-C{int(category):04d}"
+    return str(category).strip()
+
+
+def build_slideshow_request(
+    request: str,
+    duration: int,
+    shuffle: bool,
+    category: int | str,
+    sub_category: str | None = None,
+) -> dict:
+    """Build a set_slideshow_status / set_auto_rotation_status payload."""
+    payload = {
+        "request": request,
+        "value": str(duration) if duration > 0 else "off",
+        "category_id": slideshow_category_id(category),
+        "type": "shuffleslideshow" if shuffle else "slideshow",
+    }
+    if sub_category:
+        payload["sub_category_id"] = str(sub_category).strip()
+    return payload
 
 
 class _DeviceLoggerAdapter(logging.LoggerAdapter):
@@ -157,6 +248,19 @@ ART_WS_EVENT_LIVENESS_WINDOW = 180.0
 # of silence before declaring the app dead; a true zombie pushes nothing at
 # all, so it still recovers once this elapses.
 ART_WS_BROADCAST_ONLY_LIVENESS_WINDOW = 900.0
+
+# A get_artmode_status answer can trail the TV's own art_mode_changed broadcast.
+# A 2023 Frame (GQ55LS03B, local only) woken from standby by the Art Mode switch
+# broadcast art_mode_changed='on' at 15:51:16.165 and answered a
+# get_artmode_status sent 3 ms later with 'off', while its panel showed art.
+# The reply overwrote the cached state, and on a set with no IP Control or
+# SmartThings nothing read it again: art_mode_status and the switch stayed off
+# for minutes with art on screen (#456). The broadcast is the TV announcing a
+# transition, so a contradicting read within this window does not undo it. A
+# genuine change after that broadcast announces itself with a new one; past
+# the window the read is trusted again, so a broadcast that the panel never
+# followed cannot pin the state.
+ART_READ_BROADCAST_PRECEDENCE = 20.0
 
 # When the receive loop ends, the cached art_mode is dropped so a dead channel
 # cannot keep reporting a stale "on" (Art Mode being a Frame's last state
@@ -274,9 +378,20 @@ class SamsungTVAsyncArt:
         name: str = "HomeAssistant",
         supports_get_brightness: bool | None = None,
         supports_get_color_temperature: bool | None = None,
+        art_on_non_frame: bool = False,
     ) -> None:
         """Initialize the Art API."""
         self._host = host
+        # CONF_ART_ON_NON_FRAME: also ask the art-app channel when the REST
+        # flag says "not a Frame" (see supported()).
+        self._art_on_non_frame = art_on_non_frame
+        # Set once the probe got an api_version answer, or seeded from the
+        # persisted IS_FRAME_TV_ART_APP flag (mark_art_channel_confirmed).
+        # Read through art_channel_confirmed so the sensor platform can
+        # persist where the confirmation came from.
+        self._art_channel_verified = False
+        # One INFO line per session for a probe that gets no answer.
+        self._probe_silent_logged = False
         self._log = _DeviceLoggerAdapter(_LOGGER, {"host": host})
         self._port = port
         self._token = token
@@ -369,6 +484,9 @@ class SamsungTVAsyncArt:
         # overwriting event-keyed pending requests and amplifying a slow TV
         # into a reconnect storm.
         self._request_lock = asyncio.Lock()
+        # Serialises _probe_art_channel(): the platform setups call supported()
+        # together, all before the first probe has answered.
+        self._probe_lock = asyncio.Lock()
         self._request_cooldown_until = 0.0
         # Consecutive wedges on connections that never answered anything. Each
         # one doubles the recovery cooldown, so a channel the TV keeps killing
@@ -1114,9 +1232,13 @@ class SamsungTVAsyncArt:
         # get_artmode_status status report (which does carry 'value') still
         # matches here; the write's reply is still resolved by request_id below.
         if "artmode_status" in sub_event and sub_event != "set_artmode_status":
-            self.art_mode = data.get("value") == "on"
+            self._apply_artmode_read(data.get("value"), log=True)
         elif sub_event == "art_mode_changed":
-            self.art_mode = data.get("status") == "on"
+            # The broadcast carries 'status'. A 2019 Frame (0.97) answers our
+            # set_artmode_status with an art_mode_changed carrying the new
+            # state in 'value' instead (and our request id); reading 'status'
+            # alone forced art_mode False ~5 s after art was turned on (#507).
+            self.art_mode = data.get("status", data.get("value")) == "on"
             self.art_mode_broadcast_count += 1
             self.art_mode_broadcast_at[self.art_mode] = self.art_mode_broadcast_count
             self.art_mode_last_broadcast = (self.art_mode, time.monotonic())
@@ -1260,7 +1382,7 @@ class SamsungTVAsyncArt:
         """Wait for a response matching the request key."""
         if request_key not in self._pending_requests:
             self._pending_requests[request_key] = (
-                asyncio.get_event_loop().create_future()
+                asyncio.get_running_loop().create_future()
             )
 
         try:
@@ -1593,7 +1715,7 @@ class SamsungTVAsyncArt:
         request_key = wait_for_event or request_data["id"]
 
         # Create future before sending
-        future = asyncio.get_event_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
         self._pending_requests[request_key] = future
         # Point each alias at the SAME future so an answer that arrives under a
         # different identifier (e.g. a 0.97 thumbnail binary frame keyed by
@@ -1643,8 +1765,41 @@ class SamsungTVAsyncArt:
 
     # ==================== REST API Methods ====================
 
+    @property
+    def art_channel_confirmed(self) -> bool:
+        """True when art support was confirmed by the art-app probe, not REST.
+
+        False for a Frame (the REST flag answered first and the channel was
+        never asked) and until the probe has answered on a non-Frame set.
+        """
+        return self._art_channel_verified
+
+    def mark_art_channel_confirmed(self) -> None:
+        """Trust an earlier session's probe answer (IS_FRAME_TV_ART_APP).
+
+        The platforms skip the live check on that persisted flag; the media
+        player's own check (_ensure_frame_tv_check) does not read the entry,
+        so without this it re-asked the channel on the first art service after
+        every restart and, while the TV sat in deep standby, answered each art
+        service "Frame TV not supported" instead of the channel's real error.
+        Like a Frame's persisted True, the confirmation is not re-verified
+        until the option is toggled.
+        """
+        self._art_channel_verified = True
+
     async def supported(self) -> bool:
-        """Check if the TV supports Frame TV art mode."""
+        """Check if the TV supports Frame TV art mode.
+
+        The REST device info flag FrameTVSupport is the normal answer. With
+        art_on_non_frame set, a TV that reports it "false" is asked for the
+        art-app channel's api_version instead: a version string means the app
+        is there and the art features work (2026 Micro RGB R95H). A positive
+        probe is kept for the session; a silent channel is not, so a set that
+        was asleep at startup is asked again on the next call, as the REST
+        path already does.
+        """
+        if self._art_channel_verified:
+            return True
         try:
             session = await self._get_session()
             url = f"http://{self._host}:8001/api/v2/"
@@ -1653,10 +1808,62 @@ class SamsungTVAsyncArt:
                     if resp.status == 200:
                         data = await resp.json()
                         device = data.get("device", {})
-                        return device.get("FrameTVSupport") == "true"
+                        if device.get("FrameTVSupport") == "true":
+                            return True
         except Exception as ex:
             self._log.debug("Art API: Error checking support: %s", ex)
-        return False
+        if not self._art_on_non_frame:
+            return False
+        return await self._probe_art_channel()
+
+    async def _probe_art_channel(self) -> bool:
+        """Ask the art-app channel for its api_version (art_on_non_frame only).
+
+        A version string means the art app is there: remember it for the
+        session and return True. A silent channel (no answer, the request
+        cooldown, a closed socket) returns False and is not remembered, so the
+        next supported() call asks again.
+
+        The request is ``api_version`` straight away, not get_api_version():
+        that helper asks ``get_api_version`` first, which the 6.0 app on the
+        R95H never answers, so the probe would pay a full timeout before
+        asking the question the app does answer. The platform setups call
+        supported() together, all before the first probe has answered, so the
+        probe is serialised and the first answer serves the rest: one request
+        on the wire, one log line.
+        """
+        async with self._probe_lock:
+            if self._art_channel_verified:
+                return True
+            try:
+                data = await self._send_art_request(
+                    {"request": "api_version"}, timeout=self._timeout
+                )
+            except Exception as ex:
+                self._log.debug("Art API: art-app channel probe failed: %s", ex)
+                return False
+            # _send_art_request returns None when the channel does not answer.
+            version = data.get("version") if isinstance(data, dict) else None
+            if not version:
+                # Say so once per session at INFO, as the connection path does
+                # when it gives up: with the option on and the channel silent
+                # the art entities quietly stay away, and DEBUG is off by
+                # default.
+                self._log.log(
+                    logging.DEBUG if self._probe_silent_logged else logging.INFO,
+                    "Art API: FrameTVSupport is not 'true' and the art-app "
+                    "channel did not answer api_version - Art Mode features "
+                    "stay off until it does (Frame Art on a non-Frame TV is on)",
+                )
+                self._probe_silent_logged = True
+                return False
+            self._art_channel_verified = True
+            self._log.info(
+                "Art API: FrameTVSupport is not 'true' but the art-app channel "
+                "answers (api_version %s) - Art Mode features enabled",
+                version,
+            )
+            return True
 
     async def on(self) -> bool:
         """Check if the TV is on."""
@@ -2213,9 +2420,36 @@ class SamsungTVAsyncArt:
         data = await self._send_art_request({"request": "get_artmode_status"})
         if data is not None:
             value = data.get("value", data.get("status", "off"))
-            self.art_mode = value == "on"
+            # The receive loop already applied (and logged) this reply.
+            state = self._apply_artmode_read(value, log=False)
+            if state != (value == "on"):
+                return "on" if state else "off"
             return value
         return None
+
+    def _apply_artmode_read(self, value: str | None, *, log: bool) -> bool:
+        """Cache a get_artmode_status answer unless a fresh broadcast denies it.
+
+        Returns the state now cached. See ART_READ_BROADCAST_PRECEDENCE.
+        """
+        read = value == "on"
+        broadcast = self.art_mode_last_broadcast
+        if broadcast is not None:
+            announced, heard_at = broadcast
+            age = time.monotonic() - heard_at
+            if announced != read and age < ART_READ_BROADCAST_PRECEDENCE:
+                if log:
+                    self._log.debug(
+                        "Art API: get_artmode_status answered %r %.2fs after an "
+                        "art_mode_changed=%s broadcast; keeping the broadcast",
+                        value,
+                        age,
+                        "on" if announced else "off",
+                    )
+                self.art_mode = announced
+                return announced
+        self.art_mode = read
+        return read
 
     def art_mode_broadcast_since(self, mark: int, turn_on: bool) -> bool:
         """Whether an art_mode_changed broadcast to this state arrived after mark.
@@ -2236,7 +2470,7 @@ class SamsungTVAsyncArt:
         # _send_art_request's normal matching. Race both: whichever confirms
         # first (the direct response, or the broadcast updating self.art_mode)
         # wins, instead of always paying the full request timeout.
-        broadcast_future = asyncio.get_event_loop().create_future()
+        broadcast_future = asyncio.get_running_loop().create_future()
         self._art_mode_broadcast_waiters.append(broadcast_future)
         request = {"request": "set_artmode_status", "value": mode}
         self.last_set_artmode_sent = False
@@ -2321,27 +2555,32 @@ class SamsungTVAsyncArt:
         )
         return data is not None
 
-    async def get_matte_list(self, include_color: bool = False) -> list | tuple:
-        """Get list of available matte types."""
-        data = await self._send_art_request({"request": "get_matte_list"})
-        if data:
-            matte_types = data.get("matte_list", data.get("matte_type_list", "[]"))
-            if isinstance(matte_types, str):
-                try:
-                    matte_types = json.loads(matte_types)
-                except json.JSONDecodeError:
-                    matte_types = []
+    async def get_matte_list(self, include_color: bool = False) -> list | tuple | None:
+        """Get list of available matte types.
 
-            if include_color:
-                matte_colors = data.get("matte_color_list", "[]")
-                if isinstance(matte_colors, str):
-                    try:
-                        matte_colors = json.loads(matte_colors)
-                    except json.JSONDecodeError:
-                        matte_colors = []
-                return matte_types, matte_colors
-            return matte_types
-        return ([], []) if include_color else []
+        Returns ``None`` when the TV did not answer — a silent channel or its
+        recovery cooldown. A caller must tell that apart from a genuine empty
+        list: an unanswered request is not "this TV has no mattes" (#402).
+        """
+        data = await self._send_art_request({"request": "get_matte_list"})
+        if data is None:
+            return None
+        matte_types = data.get("matte_list", data.get("matte_type_list", "[]"))
+        if isinstance(matte_types, str):
+            try:
+                matte_types = json.loads(matte_types)
+            except json.JSONDecodeError:
+                matte_types = []
+
+        if include_color:
+            matte_colors = data.get("matte_color_list", "[]")
+            if isinstance(matte_colors, str):
+                try:
+                    matte_colors = json.loads(matte_colors)
+                except json.JSONDecodeError:
+                    matte_colors = []
+            return matte_types, matte_colors
+        return matte_types
 
     async def change_matte(
         self,
@@ -2624,22 +2863,39 @@ class SamsungTVAsyncArt:
         """Get auto rotation settings."""
         return await self._send_art_request({"request": "get_auto_rotation_status"})
 
+    def _slideshow_write_accepted(self, request: str, data: Any) -> bool:
+        """Whether the TV accepted a slideshow write.
+
+        A refusal comes back as ``{"event": "error", "error_code": N}``. It
+        was counted as success because it is an answer, so a duration or
+        category the TV rejects (``INVALID_PARAMETER (-7)``) reported success
+        and left the old setting in place without a word above DEBUG.
+        """
+        if data is None:
+            return False
+        if isinstance(data, dict) and data.get("event") == "error":
+            self._log.warning(
+                "Art API: the TV refused %s: %s",
+                request,
+                _describe_art_error(data.get("error_code")),
+            )
+            return False
+        return True
+
     async def set_auto_rotation_status(
         self,
         duration: int = 0,
         shuffle: bool = True,
-        category: int = 2,
+        category: int | str = 2,
+        sub_category: str | None = None,
     ) -> bool:
         """Configure auto rotation."""
         data = await self._send_art_request(
-            {
-                "request": "set_auto_rotation_status",
-                "value": str(duration) if duration > 0 else "off",
-                "category_id": f"MY-C000{category}",
-                "type": "shuffleslideshow" if shuffle else "slideshow",
-            }
+            build_slideshow_request(
+                "set_auto_rotation_status", duration, shuffle, category, sub_category
+            )
         )
-        return data is not None
+        return self._slideshow_write_accepted("set_auto_rotation_status", data)
 
     async def get_slideshow_status(self) -> dict | None:
         """Get slideshow settings."""
@@ -2649,18 +2905,16 @@ class SamsungTVAsyncArt:
         self,
         duration: int = 0,
         shuffle: bool = True,
-        category: int = 2,
+        category: int | str = 2,
+        sub_category: str | None = None,
     ) -> bool:
         """Configure slideshow settings."""
         data = await self._send_art_request(
-            {
-                "request": "set_slideshow_status",
-                "value": str(duration) if duration > 0 else "off",
-                "category_id": f"MY-C000{category}",
-                "type": "shuffleslideshow" if shuffle else "slideshow",
-            }
+            build_slideshow_request(
+                "set_slideshow_status", duration, shuffle, category, sub_category
+            )
         )
-        return data is not None
+        return self._slideshow_write_accepted("set_slideshow_status", data)
 
     async def detect_slideshow_api(self, timeout: float = 3.0) -> str | None:
         """Detect which slideshow API the TV speaks.
@@ -2721,11 +2975,14 @@ class SamsungTVAsyncArt:
         timeout: int = 30,
         hass=None,
         panel: tuple[int, int] | None = None,
+        rotation: str | None = None,
+        portrait_fill: str | None = None,
     ) -> str | None:
         """Upload a new image to the TV.
 
         The image is normalised (baseline JPEG, EXIF stripped, fitted to
-        ``panel``) before it is sent — see ``_image_prep``. Every upload path
+        ``panel`` as it hangs - ``rotation`` "landscape" / "portrait") before
+        it is sent — see ``_image_prep``. Every upload path
         funnels through here, so the card, ``art_upload`` and
         ``art_upload_batch`` all get the same treatment.
         """
@@ -2745,7 +3002,7 @@ class SamsungTVAsyncArt:
                     file = await hass.async_add_executor_job(read_file, file)
                 else:
                     # Fallback for non-HA usage
-                    file = await asyncio.get_event_loop().run_in_executor(
+                    file = await asyncio.get_running_loop().run_in_executor(
                         None, read_file, file
                     )
 
@@ -2764,10 +3021,12 @@ class SamsungTVAsyncArt:
                     _image_prep.normalise_for_frame,
                     file,
                     panel or _image_prep.DEFAULT_PANEL,
+                    rotation,
+                    portrait_fill,
                 )
             else:
                 file, _suffix = _image_prep.normalise_for_frame(
-                    file, panel or _image_prep.DEFAULT_PANEL
+                    file, panel or _image_prep.DEFAULT_PANEL, rotation, portrait_fill
                 )
             file_type = "jpg"
         except Exception as ex:  # noqa: BLE001 - unsupported/corrupt image
@@ -3003,7 +3262,7 @@ class SamsungTVAsyncArt:
                     return None
             # Register before sending so a fast reply isn't missed.
             self._pending_requests[request_id] = (
-                asyncio.get_event_loop().create_future()
+                asyncio.get_running_loop().create_future()
             )
             try:
                 await self._ws.send_bytes(frame)
@@ -3045,6 +3304,7 @@ class SamsungTVAsyncArt:
         sidecar_path: str | None = None,
         dedup_dir: str | None = None,
         panel: tuple[int, int] | None = None,
+        rotation: str | None = None,
     ) -> dict:
         """Upload a list of image files, cheaply and idempotently.
 
@@ -3112,7 +3372,9 @@ class SamsungTVAsyncArt:
                 await asyncio.sleep(throttle)
             did_upload = True
 
-            content_id = await self.upload(path, matte=matte, hass=hass, panel=panel)
+            content_id = await self.upload(
+                path, matte=matte, hass=hass, panel=panel, rotation=rotation
+            )
             if content_id:
                 uploaded.append(content_id)
                 sidecar[name] = {"content_id": content_id, "modified": mtime}
@@ -3144,20 +3406,27 @@ class SamsungTVAsyncArt:
         return await self.delete_list([content_id])
 
     async def delete_list(self, content_ids: list[str]) -> bool:
-        """Delete multiple uploaded pieces of art."""
+        """Delete uploaded art; True once the TV confirms with image_deleted.
+
+        The request is dropped silently during the socket-recovery cooldown and
+        the TV may never answer a dead channel, so returning True unconditionally
+        told a caller a delete had happened when nothing left HA (#401). Wait for
+        the ``image_deleted`` broadcast and report whether it came.
+        """
         content_id_list = [{"content_id": cid} for cid in content_ids]
-        await self._send_art_request(
+        data = await self._send_art_request(
             {
                 "request": "delete_image_list",
                 "content_id_list": content_id_list,
-            }
+            },
+            wait_for_event="image_deleted",
         )
-        # The TV broadcasts image_added when art appears but nothing when it is
-        # removed, so tell the listeners ourselves: the Frame Art coordinator
+        # The TV broadcasts image_added when art appears but nothing else when it
+        # is removed, so tell the listeners ourselves: the Frame Art coordinator
         # caches the library size and would otherwise keep publishing the old
         # count until its refresh interval elapsed.
         self._fire_art_content_event()
-        return True
+        return data is not None
 
     # ==================== Context Manager ====================
 

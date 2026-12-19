@@ -165,6 +165,9 @@ class _Coordinator(_Holder):
     def _has_current_thumbnail(self):
         return True
 
+    def _current_thumbnail_url(self):
+        return "/api/samsungtv_smart/art/abc/current.jpg?token=t&v=1"
+
     def _has_thumbnail_for(self, content_id):
         return True
 
@@ -322,7 +325,7 @@ class WiringTest(unittest.TestCase):
 
     def test_a_delete_notifies_the_listeners(self):
         block = ART[ART.index("async def delete_list") :]
-        block = block[: block.index("return True")]
+        block = block[: block.index("return data is not None")]
         self.assertIn("self._fire_art_content_event()", block)
 
     def test_the_option_is_no_longer_decorative(self):

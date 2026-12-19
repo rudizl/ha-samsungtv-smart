@@ -13,11 +13,11 @@
  * Usage Example:
  * type: custom:folder-gallery-card
  * title: My Art Gallery
- * folder: /local/frame_art/{entry_id}/personal
+ * folder_sensor: sensor.<tv>_personal   (the integration's Frame Art folder sensor)
  * columns: 4
  * image_height: 150px
  * action:
- *   service: media_player.play_media
+ *   perform_action: media_player.play_media
  *   target:
  *     entity_id: media_player.samsung_frame_tv
  *   data:
@@ -52,6 +52,7 @@ const TRANSLATIONS = {
     cancel: 'Cancel',
     action_executed: 'Action executed: {name}',
     error: 'Error: {msg}',
+    no_tv: 'No Frame TV entity: set frame_tv_entity on the card, or a target in one of its actions',
     g_nothing: 'Nothing',
     g_lightbox: 'Open preview (lightbox)',
     g_upload: 'Upload to TV',
@@ -60,7 +61,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Unfavourite',
     ed_title: 'Title',
     ed_sensor: 'Sensor (provides the image list)',
-    ed_sensor_hint: 'Required — a <code>platform: folder</code> sensor (e.g. <code>sensor.&lt;tv&gt;_store</code>). This is what lists the images.',
+    ed_sensor_hint: 'Required — a folder sensor (e.g. <code>sensor.&lt;tv&gt;_store</code>) or a sensor with an <code>images</code> attribute. This is what lists the images.',
     ed_folder: 'Folder Path (optional)',
     ed_folder_ph: 'auto-detected from the sensor',
     ed_folder_hint_auto: 'Auto-detected from the sensor — leave empty unless your files are outside <code>/config/www/</code>.',
@@ -111,6 +112,7 @@ const TRANSLATIONS = {
     cancel: 'Annuler',
     action_executed: 'Action exécutée : {name}',
     error: 'Erreur : {msg}',
+    no_tv: 'Aucune TV Frame : renseignez frame_tv_entity sur la carte, ou une cible dans l\'une de ses actions',
     g_nothing: 'Aucune',
     g_lightbox: 'Ouvrir l\'aperçu (lightbox)',
     g_upload: 'Envoyer sur la TV',
@@ -119,7 +121,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Retirer des favoris',
     ed_title: 'Titre',
     ed_sensor: 'Capteur (fournit la liste des images)',
-    ed_sensor_hint: 'Requis — un capteur <code>platform: folder</code> (ex. <code>sensor.&lt;tv&gt;_store</code>). C\'est lui qui liste les images.',
+    ed_sensor_hint: 'Requis — un capteur de dossier (ex. <code>sensor.&lt;tv&gt;_store</code>) ou un capteur avec un attribut <code>images</code>. C\'est lui qui liste les images.',
     ed_folder: 'Chemin du dossier (facultatif)',
     ed_folder_ph: 'détecté automatiquement depuis le capteur',
     ed_folder_hint_auto: 'Détecté automatiquement depuis le capteur — laissez vide sauf si vos fichiers sont hors de <code>/config/www/</code>.',
@@ -170,6 +172,7 @@ const TRANSLATIONS = {
     cancel: 'Cancelar',
     action_executed: 'Acción ejecutada: {name}',
     error: 'Error: {msg}',
+    no_tv: 'Ninguna TV Frame: indique frame_tv_entity en la tarjeta, o un destino en una de sus acciones',
     g_nothing: 'Nada',
     g_lightbox: 'Abrir vista previa (lightbox)',
     g_upload: 'Subir a la TV',
@@ -178,7 +181,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Quitar de favoritos',
     ed_title: 'Título',
     ed_sensor: 'Sensor (proporciona la lista de imágenes)',
-    ed_sensor_hint: 'Obligatorio — un sensor <code>platform: folder</code> (p. ej. <code>sensor.&lt;tv&gt;_store</code>). Es lo que lista las imágenes.',
+    ed_sensor_hint: 'Obligatorio — un sensor de carpeta (p. ej. <code>sensor.&lt;tv&gt;_store</code>) o un sensor con un atributo <code>images</code>. Es lo que lista las imágenes.',
     ed_folder: 'Ruta de carpeta (opcional)',
     ed_folder_ph: 'detectado automáticamente desde el sensor',
     ed_folder_hint_auto: 'Detectado automáticamente desde el sensor — déjalo vacío salvo que tus archivos estén fuera de <code>/config/www/</code>.',
@@ -229,6 +232,7 @@ const TRANSLATIONS = {
     cancel: 'Annulla',
     action_executed: 'Azione eseguita: {name}',
     error: 'Errore: {msg}',
+    no_tv: 'Nessuna TV Frame: imposta frame_tv_entity nella scheda, o un target in una delle sue azioni',
     g_nothing: 'Niente',
     g_lightbox: 'Apri anteprima (lightbox)',
     g_upload: 'Carica sulla TV',
@@ -237,7 +241,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Rimuovi dai preferiti',
     ed_title: 'Titolo',
     ed_sensor: 'Sensore (fornisce l\'elenco delle immagini)',
-    ed_sensor_hint: 'Obbligatorio — un sensore <code>platform: folder</code> (es. <code>sensor.&lt;tv&gt;_store</code>). È ciò che elenca le immagini.',
+    ed_sensor_hint: 'Obbligatorio — un sensore di cartella (es. <code>sensor.&lt;tv&gt;_store</code>) o un sensore con un attributo <code>images</code>. È ciò che elenca le immagini.',
     ed_folder: 'Percorso cartella (facoltativo)',
     ed_folder_ph: 'rilevato automaticamente dal sensore',
     ed_folder_hint_auto: 'Rilevato automaticamente dal sensore — lascia vuoto a meno che i file non siano fuori da <code>/config/www/</code>.',
@@ -288,6 +292,7 @@ const TRANSLATIONS = {
     cancel: 'Cancelar',
     action_executed: 'Ação executada: {name}',
     error: 'Erro: {msg}',
+    no_tv: 'Nenhuma TV Frame: defina frame_tv_entity no cartão, ou um destino em uma das suas ações',
     g_nothing: 'Nada',
     g_lightbox: 'Abrir prévia (lightbox)',
     g_upload: 'Enviar para a TV',
@@ -296,7 +301,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Remover dos favoritos',
     ed_title: 'Título',
     ed_sensor: 'Sensor (fornece a lista de imagens)',
-    ed_sensor_hint: 'Obrigatório — um sensor <code>platform: folder</code> (ex. <code>sensor.&lt;tv&gt;_store</code>). É o que lista as imagens.',
+    ed_sensor_hint: 'Obrigatório — um sensor de pasta (ex. <code>sensor.&lt;tv&gt;_store</code>) ou um sensor com um atributo <code>images</code>. É o que lista as imagens.',
     ed_folder: 'Caminho da pasta (opcional)',
     ed_folder_ph: 'detectado automaticamente pelo sensor',
     ed_folder_hint_auto: 'Detectado automaticamente pelo sensor — deixe vazio a menos que seus arquivos estejam fora de <code>/config/www/</code>.',
@@ -347,6 +352,7 @@ const TRANSLATIONS = {
     cancel: 'Mégse',
     action_executed: 'Művelet végrehajtva: {name}',
     error: 'Hiba: {msg}',
+    no_tv: 'Nincs Frame TV: adja meg a frame_tv_entity értéket a kártyán, vagy egy célt valamelyik műveletében',
     g_nothing: 'Semmi',
     g_lightbox: 'Előnézet megnyitása (lightbox)',
     g_upload: 'Feltöltés a TV-re',
@@ -355,7 +361,7 @@ const TRANSLATIONS = {
     g_unfavourite: 'Eltávolítás a kedvencekből',
     ed_title: 'Cím',
     ed_sensor: 'Szenzor (a képek listáját adja)',
-    ed_sensor_hint: 'Kötelező — egy <code>platform: folder</code> szenzor (pl. <code>sensor.&lt;tv&gt;_store</code>). Ez sorolja fel a képeket.',
+    ed_sensor_hint: 'Kötelező — egy mappa szenzor (pl. <code>sensor.&lt;tv&gt;_store</code>) vagy egy <code>images</code> attribútummal rendelkező szenzor. Ez sorolja fel a képeket.',
     ed_folder: 'Mappa útvonala (opcionális)',
     ed_folder_ph: 'automatikusan a szenzorból',
     ed_folder_hint_auto: 'Automatikusan a szenzorból — hagyd üresen, hacsak a fájljaid nem a <code>/config/www/</code> mappán kívül vannak.',
@@ -477,6 +483,31 @@ function fgcResolveDefaultFolderKey(sets, wanted) {
   for (const s of sets) if (norm(String(s.key).split('/').pop()) === w) return s.key;
   return null;
 }
+function fgcLightboxButtons(galleryType, contentId) {
+  const gt = String(galleryType || 'auto').toLowerCase();
+  if (gt === 'personal') {
+    return { select: true, unfavourite: false, upload: false, delete: true };
+  }
+  if (gt === 'favorites' || gt === 'favourites') {
+    return { select: true, unfavourite: true, upload: false, delete: false };
+  }
+  if (gt === 'upload') {
+    return { select: false, unfavourite: false, upload: true, delete: false };
+  }
+  // auto: infer from the content id. SAM- is any TV-side work (a Store or
+  // Purchased piece as well as a favourite), MY- is a personal upload, anything
+  // else is a local/other image.
+  const upper = String(contentId || '').toUpperCase();
+  const isSam = upper.startsWith('SAM-') || upper.startsWith('SAM_');
+  const isMy = upper.startsWith('MY-') || upper.startsWith('MY_');
+  const isOther = !isSam && !isMy;
+  // Unfavourite rides on every SAM- work. A multi-folder gallery mixes a
+  // favourites folder with other SAM- folders in one card and relies on this
+  // per-image detection, so the button must stay in auto mode. On a SAM- work
+  // that is in no favourites folder it is a no-op, and the service reports that
+  // honestly (#401); set gallery_type to force a fixed set per card instead.
+  return { select: isSam || isMy, unfavourite: isSam, upload: isOther, delete: isMy };
+}
 // </fgc-pure-helpers>
 
 class FolderGalleryCard extends HTMLElement {
@@ -581,7 +612,7 @@ class FolderGalleryCard extends HTMLElement {
           sensorEntities.map((e) => {
             const a = states[e]?.attributes;
             return a
-              ? [a.file_list, a.images, a.thumbnails, a.items, a.path]
+              ? [a.file_list, a.file_urls, a.images, a.thumbnails, a.items, a.path]
               : null;
           })
         );
@@ -648,17 +679,26 @@ class FolderGalleryCard extends HTMLElement {
   _imagesForSource(src) {
     const folder = this._folderUrlBase(src);
     const base = this._sensorBasePath(src);
-    const fromFileList = (fileList) => {
+    // fileUrls: the integration's own Frame Art folder sensors give each
+    // file's URL (files outside www have no /local/ address, #472).
+    const fromFileList = (fileList, fileUrls) => {
       if (typeof fileList === 'string') {
         fileList = fileList.split(',').map((f) => f.trim()).filter(Boolean);
       }
       if (!Array.isArray(fileList) || fileList.length === 0) return null;
-      return fileList.map((f) => {
+      const urls =
+        Array.isArray(fileUrls) && fileUrls.length === fileList.length
+          ? fileUrls
+          : null;
+      return fileList.map((f, i) => {
         const rel = fgcRelPath(f, base); // "/sub/file.jpg" or "/file.jpg"
         const filename = fgcBasename(rel);
         const content_id = filename.replace(/\.[^/.]+$/, '');
         return {
-          path: `${folder}${rel}`,
+          path: urls ? urls[i] : `${folder}${rel}`,
+          // The file on disk, for {{file_path}}: a private file's URL has no
+          // /local/ part to map back to /config/www/ (#472).
+          file: typeof f === 'string' && f.startsWith('/') ? f : null,
           filename,
           name: content_id,
           content_id,
@@ -667,25 +707,26 @@ class FolderGalleryCard extends HTMLElement {
       });
     };
 
-    if (src.folder_sensor) {
-      const st = this._hass.states[src.folder_sensor];
-      const imgs = st && st.attributes ? fromFileList(st.attributes.file_list) : null;
-      if (imgs) return imgs;
-    }
-    if (src.sensor) {
-      const st = this._hass.states[src.sensor];
-      if (st && st.attributes) {
-        if (st.attributes.file_list !== undefined) {
-          const imgs = fromFileList(st.attributes.file_list);
-          if (imgs) return imgs;
-        }
-        const generic =
-          st.attributes.images ||
-          st.attributes.thumbnails ||
-          st.attributes.items ||
-          [];
-        if (generic.length) return this._normalizeGeneric(generic, folder);
+    // `folder_sensor` and `sensor` read the same attributes: a folder
+    // sensor's file_list (+ file_urls), else a ready-made images /
+    // thumbnails / items list (a template sensor, e.g. the curated selection
+    // of Frame_Art_Automations.md). The visual editor writes `folder_sensor`,
+    // so a sensor with `images` picked there used to show nothing.
+    const fromSensor = (entityId) => {
+      const st = this._hass.states[entityId];
+      if (!st || !st.attributes) return null;
+      const a = st.attributes;
+      if (a.file_list !== undefined) {
+        const imgs = fromFileList(a.file_list, a.file_urls);
+        if (imgs) return imgs;
       }
+      const generic = a.images || a.thumbnails || a.items || [];
+      return generic.length ? this._normalizeGeneric(generic, folder) : null;
+    };
+    for (const entityId of [src.folder_sensor, src.sensor]) {
+      if (!entityId) continue;
+      const imgs = fromSensor(entityId);
+      if (imgs) return imgs;
     }
     if (src.image_list && src.image_list.length > 0) {
       return this._normalizeGeneric(src.image_list, folder);
@@ -699,7 +740,10 @@ class FolderGalleryCard extends HTMLElement {
         const filename = fgcBasename(img);
         const content_id = filename.replace(/\.[^/.]+$/, '');
         return {
-          path: img.startsWith('/local') ? img : `${folder}/${filename}`,
+          path:
+            img.startsWith('/local') || img.startsWith('/api/')
+              ? img
+              : `${folder}/${filename}`,
           filename,
           name: content_id,
           content_id,
@@ -1226,7 +1270,7 @@ class FolderGalleryCard extends HTMLElement {
           }
           this._dtIndex = -1;
           this._dtTime = 0;
-          this.executeAction(this._images[index], this._config.double_tap_action);
+          this._runGesture(this._images[index], this._config.double_tap_action);
         } else {
           this._dtIndex = index;
           this._dtTime = now;
@@ -1264,7 +1308,7 @@ class FolderGalleryCard extends HTMLElement {
     if (actionBtn) {
       actionBtn.addEventListener('click', () => {
         if (this._selectedImage) {
-          this.executeAction(this._selectedImage);
+          this._runLightboxAction(this._selectedImage, 'select');
           this.closeLightbox();
         }
       });
@@ -1280,7 +1324,7 @@ class FolderGalleryCard extends HTMLElement {
     if (uploadBtn) {
       uploadBtn.addEventListener('click', () => {
         if (this._selectedImage) {
-          this.executeAction(this._selectedImage, this._config.action);
+          this._runLightboxAction(this._selectedImage, 'upload');
           this.closeLightbox();
         }
       });
@@ -1308,75 +1352,163 @@ class FolderGalleryCard extends HTMLElement {
     this._selectedImage = imageData;
     img.src = imageData.path;
     lightbox.classList.add('open');
+    this._liftOverlay();
 
-    // Which action buttons to show. When `gallery_type` is set, it forces the
-    // button set for the whole gallery, so e.g. an upload folder always offers
-    // Upload even if a filename happens to look like a content id. Otherwise
-    // fall back to per-image detection from the content_id prefix.
-    let showSelect;
-    let showUnfavourite;
-    let showUpload;
-    let showDelete;
+    // Which action buttons to show: gallery_type forces a fixed set for the
+    // whole card, otherwise the set is inferred per image from the content id.
+    // See fgcLightboxButtons (pure, unit-tested).
+    const btns = fgcLightboxButtons(
+      this._config.gallery_type,
+      imageData.content_id || imageData.name || ''
+    );
+    if (actionBtn) actionBtn.style.display = btns.select ? 'inline-block' : 'none';
+    if (unfavouriteBtn) unfavouriteBtn.style.display = btns.unfavourite ? 'inline-block' : 'none';
+    if (uploadBtn) uploadBtn.style.display = btns.upload ? 'inline-block' : 'none';
+    if (deleteBtn) deleteBtn.style.display = btns.delete ? 'inline-block' : 'none';
+  }
 
-    const gt = (this._config.gallery_type || 'auto').toLowerCase();
-    if (gt === 'personal') {
-      showSelect = true;  showUnfavourite = false; showUpload = false; showDelete = true;
-    } else if (gt === 'favorites' || gt === 'favourites') {
-      showSelect = true;  showUnfavourite = true;  showUpload = false; showDelete = false;
-    } else if (gt === 'upload') {
-      showSelect = false; showUnfavourite = false; showUpload = true;  showDelete = false;
-    } else {
-      // auto: infer from the content id
-      const contentId = imageData.content_id || imageData.name || '';
-      const upper = contentId.toUpperCase();
-      const isSam = upper.startsWith('SAM-') || upper.startsWith('SAM_');
-      const isMy = upper.startsWith('MY-') || upper.startsWith('MY_');
-      const isOther = !isSam && !isMy;
-      showSelect = isSam || isMy;
-      showUnfavourite = isSam;
-      showUpload = isOther;
-      showDelete = isMy;
-    }
-
-    if (actionBtn) actionBtn.style.display = showSelect ? 'inline-block' : 'none';
-    if (unfavouriteBtn) unfavouriteBtn.style.display = showUnfavourite ? 'inline-block' : 'none';
-    if (uploadBtn) uploadBtn.style.display = showUpload ? 'inline-block' : 'none';
-    if (deleteBtn) deleteBtn.style.display = showDelete ? 'inline-block' : 'none';
+  // The configured actions, in the order the lightbox looks at them: the legacy
+  // `action:` block first, then the gesture actions written in object form.
+  _configuredActions() {
+    const c = this._config;
+    return [c.action, c.tap_action, c.double_tap_action, c.hold_action].filter(
+      (a) => a && typeof a === 'object'
+    );
   }
 
   _getEntityId() {
-    if (this._config.action && this._config.action.target && this._config.action.target.entity_id)
-      return this._config.action.target.entity_id;
-    if (this._config.action && this._config.action.data && this._config.action.data.entity_id)
-      return this._config.action.data.entity_id;
-    // Fallback to the dedicated Frame TV entity, so the lightbox buttons still
-    // resolve a target even when no `action` is configured (e.g. tap opens the
-    // lightbox and there is no separate tap action).
-    return this._config.frame_tv_entity || this._config.tv_entity || '';
+    // The TV the lightbox buttons act on. It used to come from `action:` only,
+    // so the documented "tap: lightbox / double_tap: perform_action" layout
+    // (no `action:` key) left Delete with target.entity_id '' ("expected 'all'
+    // or 'none'") and Select doing nothing (#416). A gesture action's target
+    // is just as good a source.
+    const entityOf = (a) =>
+      (a.target && a.target.entity_id) || (a.data && a.data.entity_id) || '';
+    const legacy = this._config.action;
+    if (legacy && typeof legacy === 'object' && entityOf(legacy)) return entityOf(legacy);
+    if (this._config.frame_tv_entity || this._config.tv_entity)
+      return this._config.frame_tv_entity || this._config.tv_entity;
+    for (const a of this._configuredActions()) {
+      const id = entityOf(a);
+      if (id) return id;
+    }
+    return '';
   }
 
-  _callUnfavourite(imageData) {
-    if (!this._hass) return;
-    const entityId = this._getEntityId();
-    const contentId = imageData.content_id || imageData.name || '';
-    this._hass.callService(
-      'samsungtv_smart', 'art_set_favourite',
-      { content_id: contentId, status: 'off' },
-      { entity_id: entityId }
+  // Run the lightbox's Select (art_select_image) or Upload (art_upload) button.
+  // The legacy `action:` block keeps priority, so a gallery wired to some other
+  // service still runs it. Otherwise use the gesture action that calls the same
+  // service, and as a last resort the gallery type's standard call on the TV the
+  // card resolves - a lightbox reached by any gesture then works (#416).
+  _runLightboxAction(imageData, kind) {
+    if (this._config.action && typeof this._config.action === 'object') {
+      this.executeAction(imageData, this._config.action);
+      return;
+    }
+    const service = kind === 'upload' ? 'art_upload' : 'art_select_image';
+    const found = this._configuredActions().find((a) =>
+      (a.perform_action || a.service || '').endsWith(service)
     );
-    this.showToast(this._t('removed_fav'));
+    if (found) {
+      this.executeAction(imageData, found);
+      return;
+    }
+    const entityId = this._getEntityId();
+    if (!entityId) {
+      this.showToast(this._t('error', { msg: this._t('no_tv') }), true);
+      return;
+    }
+    this.executeAction(imageData, {
+      perform_action: `samsungtv_smart.${service}`,
+      target: { entity_id: entityId },
+      data:
+        kind === 'upload'
+          ? { file_path: '{{file_path}}' }
+          : { content_id: '{{content_id}}' },
+    });
   }
 
-  _callDelete(imageData) {
+  // A double tap or long press: an action object, or 'lightbox' to open the
+  // preview. 'lightbox' used to be read for tap_action only, so
+  // `double_tap_action: lightbox` did nothing at all (#416).
+  _runGesture(imageData, gesture) {
+    if (gesture === 'lightbox') {
+      this.openLightbox(imageData);
+    } else if (gesture === 'more-info' || (gesture && gesture.action === 'more-info')) {
+      if (this._config.entity)
+        this.fireEvent('hass-more-info', { entityId: this._config.entity });
+    } else if (gesture && typeof gesture === 'object' && gesture.action !== 'none') {
+      this.executeAction(imageData, gesture);
+    }
+  }
+
+  // Both services return {success} or {error} and declare SupportsResponse, so
+  // wait for the answer and toast the real outcome. Toasting right after the
+  // call (before it returned) told the user an action had happened when the TV
+  // never confirmed it (#401). notifyOnError=false, returnResponse=true.
+  //
+  // They are ENTITY services, and Home Assistant keys an entity service's
+  // response by entity id: {"media_player.x": {"error": "..."}}. Reading
+  // response.error straight off found undefined and toasted success for every
+  // answer (#405). Fall back to the single entry when the id we targeted is
+  // not the key (a target given as a device or area resolves to another).
+  _serviceError(result, entityId) {
+    const response = result && result.response;
+    if (!response || typeof response !== 'object') return null;
+    let entry = response[entityId];
+    if (!entry) {
+      const entries = Object.values(response).filter(
+        (v) => v && typeof v === 'object'
+      );
+      if (entries.length === 1) entry = entries[0];
+    }
+    return (entry && entry.error) || null;
+  }
+
+  async _callUnfavourite(imageData) {
     if (!this._hass) return;
     const entityId = this._getEntityId();
+    if (!entityId) {
+      this.showToast(this._t('error', { msg: this._t('no_tv') }), true);
+      return;
+    }
     const contentId = imageData.content_id || imageData.name || '';
-    this._hass.callService(
-      'samsungtv_smart', 'art_delete',
-      { content_id: contentId },
-      { entity_id: entityId }
-    );
-    this.showToast(this._t('artwork_deleted'));
+    try {
+      const result = await this._hass.callService(
+        'samsungtv_smart', 'art_set_favourite',
+        { content_id: contentId, status: 'off' },
+        { entity_id: entityId },
+        false, true
+      );
+      const err = this._serviceError(result, entityId);
+      if (err) this.showToast(this._t('error', { msg: err }), true);
+      else this.showToast(this._t('removed_fav'));
+    } catch (e) {
+      this.showToast(this._t('error', { msg: e.message }), true);
+    }
+  }
+
+  async _callDelete(imageData) {
+    if (!this._hass) return;
+    const entityId = this._getEntityId();
+    if (!entityId) {
+      this.showToast(this._t('error', { msg: this._t('no_tv') }), true);
+      return;
+    }
+    const contentId = imageData.content_id || imageData.name || '';
+    try {
+      const result = await this._hass.callService(
+        'samsungtv_smart', 'art_delete',
+        { content_id: contentId },
+        { entity_id: entityId },
+        false, true
+      );
+      const err = this._serviceError(result, entityId);
+      if (err) this.showToast(this._t('error', { msg: err }), true);
+      else this.showToast(this._t('artwork_deleted'));
+    } catch (e) {
+      this.showToast(this._t('error', { msg: e.message }), true);
+    }
   }
 
   closeLightbox() {
@@ -1384,6 +1516,34 @@ class FolderGalleryCard extends HTMLElement {
     if (lightbox) {
       lightbox.classList.remove('open');
       this._selectedImage = null;
+    }
+    this._liftOverlay();
+  }
+
+  // The lightbox and the Frame chooser are position:fixed with a high
+  // z-index, but that z-index only ranks them inside this card. In a stack
+  // (vertical-stack, a Bubble Card pop-up) a card placed after this one is
+  // painted on top of them, so e.g. the upload card's form showed through the
+  // lightbox. While either overlay is open, raise the card itself above its
+  // siblings; put it back when both are closed.
+  _liftOverlay() {
+    const root = this.shadowRoot;
+    const open = ['lightbox', 'frame-chooser'].some((id) =>
+      root.getElementById(id)?.classList.contains('open')
+    );
+    if (open) {
+      if (this._liftedStyle === undefined) {
+        this._liftedStyle = {
+          position: this.style.position,
+          zIndex: this.style.zIndex,
+        };
+      }
+      if (!this.style.position) this.style.position = 'relative';
+      this.style.zIndex = '1000';
+    } else if (this._liftedStyle !== undefined) {
+      this.style.position = this._liftedStyle.position;
+      this.style.zIndex = this._liftedStyle.zIndex;
+      this._liftedStyle = undefined;
     }
   }
 
@@ -1433,7 +1593,7 @@ class FolderGalleryCard extends HTMLElement {
     const imageData = this._images[index];
     
     if (this._config.hold_action) {
-      this.executeAction(imageData, this._config.hold_action);
+      this._runGesture(imageData, this._config.hold_action);
     } else {
       this.openLightbox(imageData);
     }
@@ -1485,7 +1645,10 @@ class FolderGalleryCard extends HTMLElement {
       if (typeof obj === 'string') {
         return obj
           .replace(/\{\{image_path\}\}/g, imageData.path)
-          .replace(/\{\{file_path\}\}/g, imageData.path.replace('/local/', '/config/www/'))
+          .replace(
+            /\{\{file_path\}\}/g,
+            imageData.file || imageData.path.replace('/local/', '/config/www/')
+          )
           .replace(/\{\{filename\}\}/g, imageData.filename)
           .replace(/\{\{name\}\}/g, imageData.name)
           .replace(/\{\{content_id\}\}/g, imageData.content_id || '')
@@ -1623,11 +1786,13 @@ class FolderGalleryCard extends HTMLElement {
     };
 
     chooser.classList.add('open');
+    this._liftOverlay();
   }
 
   _closeFrameChooser() {
     const chooser = this.shadowRoot.getElementById('frame-chooser');
     if (chooser) chooser.classList.remove('open');
+    this._liftOverlay();
   }
 
   showToast(message, isError = false) {
@@ -1705,6 +1870,7 @@ class FolderGalleryCardEditor extends HTMLElement {
   _actionKind(action) {
     // Map a config action back to a gesture preset:
     // select | upload | delete | unfavourite | none.
+    if (action === 'lightbox') return 'lightbox';
     if (!action || typeof action !== 'object') return 'none';
     const svc = (action.service || action.perform_action || '').toLowerCase();
     if (svc.includes('art_select_image')) return 'select';
@@ -1738,7 +1904,8 @@ class FolderGalleryCardEditor extends HTMLElement {
   }
 
   // Gesture presets available for the current gallery_type. Each entry is
-  // { v: kind, l: label }. `lightbox` (preview) is offered for single tap only.
+  // { v: kind, l: label }. `lightbox` (preview) is offered for every gesture:
+  // tap to display, double tap to preview is a layout people want (#416).
   _gestureOptions(includeLightbox) {
     const gt = (this._config.gallery_type || 'auto').toLowerCase();
     const opts = [{ v: 'none', l: this._t('g_nothing') }];
@@ -1762,6 +1929,8 @@ class FolderGalleryCardEditor extends HTMLElement {
   // the card's setConfig can detect the missing entity and refuse to save.
   _buildAction(kind, tvEntity) {
     if (kind === 'none' || !kind) return null;
+    // The preview is a gesture of its own, not a service call (#416).
+    if (kind === 'lightbox') return 'lightbox';
     const target = tvEntity ? { entity_id: tvEntity } : undefined;
     switch (kind) {
       case 'select':
@@ -1908,7 +2077,7 @@ class FolderGalleryCardEditor extends HTMLElement {
       <div class="form-row">
         <label>${this._t('ed_double_tap')}</label>
         <select id="_dtap_kind">
-          ${this._gestureOptions(false)
+          ${this._gestureOptions(true)
             .map((o) => `<option value="${o.v}" ${sel(o.v, dtapKind)}>${o.l}</option>`)
             .join('')}
         </select>
@@ -1916,7 +2085,7 @@ class FolderGalleryCardEditor extends HTMLElement {
       <div class="form-row">
         <label>${this._t('ed_long_press')}</label>
         <select id="_hold_kind">
-          ${this._gestureOptions(false)
+          ${this._gestureOptions(true)
             .map((o) => `<option value="${o.v}" ${sel(o.v, holdKind)}>${o.l}</option>`)
             .join('')}
         </select>
@@ -1974,7 +2143,7 @@ class FolderGalleryCardEditor extends HTMLElement {
     // Only keep gesture kinds that are valid for the selected gallery type
     // (e.g. switching to "upload" drops a stale "select"/"delete" choice).
     const validTap = new Set(this._gestureOptions(true).map((o) => o.v));
-    const validGesture = new Set(this._gestureOptions(false).map((o) => o.v));
+    const validGesture = new Set(this._gestureOptions(true).map((o) => o.v));
     const clamp = (kind, valid) => (valid.has(kind) ? kind : 'none');
 
     // Single tap

@@ -1166,8 +1166,16 @@ class SamsungTVWS:
         """Return current running app."""
         return self._running_app
 
-    def is_app_running(self, app_id: str) -> bool | None:
-        """Return if app_id is running app."""
+    def is_app_running(
+        self, app_id: str, *, max_age: float | None = None
+    ) -> bool | None:
+        """Return whether app_id is running, or None without a usable reading."""
+        if max_age is not None:
+            seen = self._running_apps.get(app_id)
+            if seen is None or not (
+                0 <= (datetime.now(timezone.utc) - seen).total_seconds() <= max_age
+            ):
+                return None
         if app_id == self._running_app:
             return True
         if (last_seen := self._running_apps.get(app_id)) is None:
@@ -1286,6 +1294,17 @@ class SamsungTVWS:
     def set_power_off_request(self):
         """Remove a previous power on request."""
         self._power_on_requested = False
+
+    def power_on_requested_within(self, seconds: float) -> bool:
+        """True while a power-on request of the last ``seconds`` is pending.
+
+        A power-off request, or the TV coming on (for a Frame, its art status),
+        clears the request.
+        """
+        if not self._power_on_requested:
+            return False
+        elapsed = datetime.now(timezone.utc) - self._power_on_requested_time
+        return elapsed.total_seconds() < seconds
 
     def start_poll(self):
         """Start polling the TV for status."""
@@ -1474,11 +1493,29 @@ class SamsungTVWS:
         )
 
     def hold_key(self, key, seconds):
-        """Send a key to the TV and keep it pressed for specific number of seconds"""
-        if self.send_key(key, key_press_delay=0, cmd="Press"):
-            time.sleep(seconds)
-            return self.send_key(key, key_press_delay=0, cmd="Release")
-        return False
+        """Send a key to the TV and keep it pressed for specific number of seconds.
+
+        The Release only goes out on the remote channel that carried the Press.
+        A TV that goes to standby during the hold closes that channel, and
+        _ws_send would then open a new connection just to send the Release:
+        it releases nothing (that connection never pressed the key), and
+        opening a connection to a Frame in networked standby wakes it. A 32"
+        LS03C powered off this way, with IP Control still refusing after a
+        power cut, went to standby on the Press and came back on at the
+        Release, 3 s later (#461).
+        """
+        pressed_on = self._ws_remote
+        if not self.send_key(key, key_press_delay=0, cmd="Press"):
+            return False
+        time.sleep(seconds)
+        if pressed_on is not None and self._ws_remote is not pressed_on:
+            self._log.debug(
+                "Not releasing %s: the channel it was pressed on closed during "
+                "the hold (TV going to standby); a new connection would wake it",
+                key,
+            )
+            return True
+        return self.send_key(key, key_press_delay=0, cmd="Release")
 
     def send_text(self, text, send_delay=None):
         """Send a text string to the TV."""
@@ -1524,8 +1561,47 @@ class SamsungTVWS:
             key_press_delay=0,
         )
 
-    def run_app(self, app_id, action_type="", meta_tag="", *, use_remote=False):
-        """Launch an app using appropriate WS channel."""
+    def run_app(
+        self,
+        app_id,
+        action_type="",
+        meta_tag="",
+        *,
+        use_remote=False,
+        launch_data: dict | None = None,
+    ):
+        """Launch an app using appropriate WS channel.
+
+        ``launch_data``: deep-link data for the app, sent as ``params.data`` of
+        ``ms.application.start`` on the control channel (#518). What the app
+        expects is the app's business: the integration passes it through as
+        is. That launch needs the control channel, so it fails without it
+        rather than falling back to ``ed.apps.launch``, which would drop the
+        data.
+        """
+        if launch_data is not None:
+            if not self._ws_control:
+                self._log.debug(
+                    "Cannot launch %s with launch data: control channel not open",
+                    app_id,
+                )
+                return False
+            self._log.debug(
+                "Sending run app app_id: %s launch_data: %s", app_id, launch_data
+            )
+            # The request id is the app id, as for a launch without data: the
+            # TV's reply then marks that app as running, like any launch.
+            return self._ws_send(
+                {
+                    "id": app_id,
+                    "method": "ms.application.start",
+                    "params": {"id": app_id, "data": launch_data},
+                },
+                key_press_delay=0,
+                use_control=True,
+                ws_socket=self._ws_control,
+            )
+
         if not action_type:
             app = self._installed_app.get(app_id)
             if app:

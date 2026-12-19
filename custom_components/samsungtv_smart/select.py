@@ -6,7 +6,9 @@ import asyncio
 from collections.abc import Callable
 import json
 import logging
+import re
 import time
+from typing import NamedTuple
 
 from homeassistant.components.select import SCAN_INTERVAL, SelectEntity
 from homeassistant.config_entries import ConfigEntry
@@ -22,14 +24,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.storage import Store
 
-from .api.art import SamsungTVAsyncArt
+from .api.art import SamsungTVAsyncArt, parse_matte_options
 from .api.ipcontrol import (
     COLOR_TONE_OPTIONS,
     PICTURE_MODE_OPTIONS,
@@ -40,7 +43,15 @@ from .api.ipcontrol import (
     SamsungIPControlUnsupportedError,
     resolve_speaker_select_option,
 )
-from .api.mobilebff import SamsungMobileBFF, SettingLayer, picture_mode_ocf
+from .api.mobilebff import (
+    SETTING_APPLIED,
+    SETTING_UNREPORTED,
+    SamsungMobileBFF,
+    SettingLayer,
+    apps_from_data,
+    apps_to_data,
+    picture_mode_ocf,
+)
 from .api.shared_read import shared_json_get
 from .const import (
     AUTH_METHOD_OAUTH,
@@ -55,11 +66,14 @@ from .const import (
     DATA_ART_API,
     DATA_CFG,
     DATA_MOBILEBFF,
+    DATA_PICTURE_MODE_SETTLE,
+    DEFAULT_APP,
     DEFAULT_PORT,
     DOMAIN,
     WS_PREFIX,
     ip_control_port,
 )
+from .ip_settings import IP_SELECTS, IPSetting, IPSettingEntity
 from .picture_mode_keys import (
     PICTURE_MODE_GENERATED_OPTION,
     picture_mode_ip_base,
@@ -77,6 +91,11 @@ _LOGGER = logging.getLogger(__name__)
 # consume the active-TV retry budget.
 _RETRY_INTERVAL = 30  # seconds between checks/retries
 _MAX_RETRIES = 10  # give up after 10 failed requests while the TV is reachable
+
+# A generated picture-mode code read within this many seconds of a media-player
+# source change is not trusted as a content code: an app switch briefly reports
+# a home-screen id the TV never accepts for a set (#397).
+_SOURCE_SETTLE_SECONDS = 10
 
 # Matte catalogue to fall back on when the TV never answers get_matte_list.
 # A 2019 Frame (art API 0.97, #315) does not serve that enumeration, so the
@@ -97,6 +116,13 @@ _MATTE_TYPES_FALLBACK = [
     "mix",
     "squares",
 ]
+# How long a matte the user just applied wins over the Frame Art sensor's
+# published one. Home Assistant re-reads a polled entity right after a service
+# call, and the sensor only picks the new matte up on its next art poll, so
+# without this the select would jump back to the old matte for a few seconds.
+# If the TV never reports the new matte in that window, the sensor wins again.
+MATTE_PENDING_GRACE = 20.0
+
 _MATTE_COLORS_FALLBACK = [
     "black",
     "neutral",
@@ -176,6 +202,16 @@ async def async_setup_entry(
         _LOGGER.debug(
             "IP Control color tone + speaker selects created for %s", device_name
         )
+        # Expert picture selects (disabled by default; see ip_settings.py).
+        async_add_entities(
+            [
+                SamsungTVIPSettingSelect(
+                    hass, entry, host, device_name, device_unique_id, setting
+                )
+                for setting in IP_SELECTS
+            ],
+            False,
+        )
 
     session = async_get_clientsession(hass)
 
@@ -228,11 +264,30 @@ async def async_setup_entry(
     # The TV's quick-settings channel: the picture modes the current input
     # offers, and the current one, pushed locally (see api/mobilebff.py).
     # Opened only while the TV is in normal viewing, where the list matters.
+    #
+    # The home-screen app list also comes from this channel, so on a Frame
+    # (which never answers the legacy WebSocket app-list request) the apps are
+    # unknown until the TV is next watched after a restart — they vanish from
+    # the source list in the meantime. Cache the last list on disk and seed the
+    # client with it, so the apps are a source immediately, and refresh it
+    # whenever a live read brings a different list.
+    app_store = Store(hass, 1, f"{DOMAIN}_apps_{entry.entry_id}")
+    cached = await app_store.async_load()
+    initial_apps = apps_from_data(
+        cached.get("apps") if isinstance(cached, dict) else None
+    )
+
+    @callback
+    def _save_apps(apps) -> None:
+        app_store.async_delay_save(lambda: {"apps": apps_to_data(apps)}, 5)
+
     mobilebff = SamsungMobileBFF(
         session,
         host,
         f"{WS_PREFIX} {ws_name} Settings",
         lambda: _tv_normal_viewing(hass, entry.entry_id),
+        initial_apps=initial_apps,
+        on_apps_changed=_save_apps,
     )
     # Shared with the media player (local input switch and sound mode).
     hass.data[DOMAIN][entry.entry_id][DATA_MOBILEBFF] = mobilebff
@@ -455,16 +510,24 @@ async def _load_matte_options(
 
         try:
             async with asyncio.timeout(10):
-                matte_types, matte_colors = await art_api.get_matte_list(
-                    include_color=True
-                )
+                matte = await art_api.get_matte_list(include_color=True)
 
-            type_options = [
-                m["matte_type"] if isinstance(m, dict) else str(m) for m in matte_types
-            ]
-            color_options = [
-                m["color"] if isinstance(m, dict) else str(m) for m in matte_colors
-            ]
+            if matte is None:
+                # No answer (silent channel or its cooldown), not "no mattes":
+                # retry, then fall back to the catalogue — never log [] | []
+                # and leave the selects stuck on one option (#402).
+                _LOGGER.debug(
+                    "Matte list not answered (attempt %d/%d), retrying in %ds",
+                    attempt,
+                    _MAX_RETRIES,
+                    _RETRY_INTERVAL,
+                )
+                await asyncio.sleep(_RETRY_INTERVAL)
+                continue
+
+            matte_types, matte_colors = matte
+
+            type_options, color_options = parse_matte_options(matte_types, matte_colors)
 
             if type_options:
                 type_select.set_options(type_options)
@@ -589,6 +652,18 @@ def _parse_artmode_setting_options(item: dict) -> list[str]:
     return [str(current)] if current is not None else []
 
 
+def _art_supports(device_info: dict | None, flag: str) -> bool | None:
+    """Read a ``support_*`` flag from art device_info; None when it is unknown.
+
+    The TV reports the flags as the strings ``"TRUE"``/``"FALSE"``. None means
+    the channel did not answer get_device_info, or the flag is absent — not the
+    same as a definite "no".
+    """
+    if not isinstance(device_info, dict) or flag not in device_info:
+        return None
+    return str(device_info.get(flag)).strip().upper() == "TRUE"
+
+
 async def _load_motion_options(
     hass: HomeAssistant,
     art_api: SamsungTVAsyncArt,
@@ -599,13 +674,16 @@ async def _load_motion_options(
 ) -> None:
     """Probe Art Mode motion sensor settings and create selects only if present.
 
-    Not every Frame model has a motion sensor, and there is no dedicated
-    "supported" flag for it — the only way to know is to ask
-    get_artmode_settings and see whether the TV reports the item.
+    Not every Frame model has a motion/ambient-light sensor. The TV's own
+    ``get_device_info`` reports ``support_motion_sensor`` /
+    ``support_brightness_sensor``: those tell a model that truly has no sensor
+    apart from a channel that merely did not answer yet, so a silent channel at
+    setup is retried instead of being written off as "no such sensor" (#402).
     """
     for attempt in range(_MAX_RETRIES):
         try:
             async with asyncio.timeout(10):
+                device_info = await art_api.get_device_info()
                 sensitivity_item = await art_api.get_artmode_settings(
                     "motion_sensitivity"
                 )
@@ -613,6 +691,29 @@ async def _load_motion_options(
                 brightness_sensor_item = await art_api.get_artmode_settings(
                     "brightness_sensor_setting"
                 )
+
+            supports_motion = _art_supports(device_info, "support_motion_sensor")
+            supports_brightness = _art_supports(
+                device_info, "support_brightness_sensor"
+            )
+
+            # A set whose art app says it has no sensor still answers the
+            # setting reads: the 2026 Micro RGB R95H (support_motion_sensor and
+            # support_brightness_sensor both FALSE) returns motion_sensitivity
+            # "false", motion_timer 240 and brightness_sensor_setting on - the
+            # settings exist in the firmware, the hardware behind them does
+            # not, and the Motion Sensitivity select built from them had
+            # "false" as its only option. The flags are the TV's own word on
+            # the hardware (that is why #402 reads them), so a definite FALSE
+            # discards the matching answers; None (the channel did not say)
+            # keeps the controls the TV answered, as before. Motion Timer is
+            # Sleep After, "off after N minutes without motion" in Samsung's
+            # words, so it follows the motion flag.
+            if supports_motion is False:
+                sensitivity_item = None
+                timer_item = None
+            if supports_brightness is False:
+                brightness_sensor_item = None
 
             entities = []
 
@@ -670,16 +771,53 @@ async def _load_motion_options(
                     device_name,
                     [e._setting_name for e in entities],
                 )
+                return
+
+            # Nothing to create. Decide whether that is final or just a channel
+            # that has not answered yet (#402).
+            channel_silent = (
+                device_info is None
+                and sensitivity_item is None
+                and timer_item is None
+                and brightness_sensor_item is None
+            )
+            supported_but_unread = (
+                supports_motion is True or supports_brightness is True
+            )
+            if (channel_silent or supported_but_unread) and attempt + 1 < _MAX_RETRIES:
+                _LOGGER.debug(
+                    "Art Mode motion/brightness settings not ready for %s "
+                    "(attempt %d/%d; support_motion=%s support_brightness=%s), "
+                    "retrying in %ds",
+                    device_name,
+                    attempt + 1,
+                    _MAX_RETRIES,
+                    supports_motion,
+                    supports_brightness,
+                    _RETRY_INTERVAL,
+                )
+                await asyncio.sleep(_RETRY_INTERVAL)
+                continue
+
+            if supports_motion is False and supports_brightness is False:
+                _LOGGER.info(
+                    "TV %s reports no motion/brightness sensor "
+                    "(support_motion_sensor and support_brightness_sensor are "
+                    "FALSE), so the Motion Sensitivity, Motion Timer and "
+                    "Brightness Sensor controls are intentionally not created. "
+                    "This is expected on TVs without the sensor; it is not "
+                    "an error.",
+                    device_name,
+                )
             else:
                 _LOGGER.info(
                     "TV %s did not report any Art Mode motion/brightness sensor "
                     "settings (motion_sensitivity, motion_timer, "
-                    "brightness_sensor_setting) — this model has no such sensor, "
-                    "so the Motion Sensitivity, Motion Timer and Brightness "
-                    "Sensor controls are intentionally not created. This is "
-                    "expected on Frames without the motion/ambient-light sensor "
-                    "(e.g. some 2020/2021 models); it is not an error.",
+                    "brightness_sensor_setting) after %d attempts — the controls "
+                    "are not created. If the TV does have the sensor, reload the "
+                    "entry once its art channel is answering again.",
                     device_name,
+                    _MAX_RETRIES,
                 )
             return
 
@@ -758,7 +896,7 @@ class SamsungTVIPControlColorToneSelect(SelectEntity):
         self._ip_control: SamsungIPControl | None = None
         self._ip_control_token: str | None = None
         self._attr_unique_id = f"{device_unique_id}_ip_control_color_tone"
-        self._attr_name = "Color Tone"
+        self._attr_translation_key = "ip_color_tone"
         self._attr_options = list(COLOR_TONE_OPTIONS)
         self._attr_current_option: str | None = None
         self._attr_available = False
@@ -1077,6 +1215,15 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
         self._attr_current_option: str | None = None
         # Last value the TV reported, variant included (e.g. StandardHDR).
         self._tv_value: str | None = None
+        # The last generated (AI Customisation) code the TV took for content:
+        # one it accepted on a set, or reported during stable playback. The
+        # set falls back to it when the freshly-learned code is a stale
+        # home-screen / app-switch id the TV refuses with -32002 (#397).
+        self._last_usable_generated: str | None = None
+        # Media-player source last seen, and when it last changed, so a
+        # generated reading taken during an app switch is not trusted (#397).
+        self._last_source: str | None = None
+        self._source_changed_at: float = 0.0
         self._attr_available = False
         self._unsupported_logged = False
 
@@ -1121,8 +1268,30 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
         """Expose the raw value the TV reported (HDR variant included)."""
         return {"tv_picture_mode": self._tv_value} if self._tv_value else None
 
-    def _apply_tv_value(self, value: str) -> None:
-        """Show what the TV reported, learning a mode not offered yet."""
+    def _mp_source(self) -> str | None:
+        """The source the media player reports for this TV, if any."""
+        hass = getattr(self, "hass", None)
+        if hass is None:
+            return None
+        try:
+            registry = er.async_get(hass)
+            for entity in registry.entities.get_entries_for_config_entry_id(
+                self._entry_id
+            ):
+                if entity.domain != "media_player":
+                    continue
+                state = hass.states.get(entity.entity_id)
+                return state.attributes.get("source") if state else None
+        except (AttributeError, TypeError):
+            return None
+        return None
+
+    def _apply_tv_value(self, value: str, *, from_set: bool = False) -> None:
+        """Show what the TV reported, learning a mode not offered yet.
+
+        ``from_set`` marks a value the TV just accepted on a set, so it is
+        always a code good for the current content.
+        """
         self._tv_value = value
         if picture_mode_ip_is_generated(value):
             # AI Customisation: one option for the whole generated family, and
@@ -1130,6 +1299,22 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
             # back only the id it is reporting for what is on screen (#352).
             option = PICTURE_MODE_GENERATED_OPTION
             ocf = value
+            # Remember a generated code the TV took for content, so a later
+            # set can fall back to it when the freshly-learned id is a stale
+            # home-screen / app-switch one the TV refuses (#397). Trust a code
+            # it just accepted on a set; from a poll, trust it only once the
+            # media-player source has settled (an app switch reports an id the
+            # TV never accepts for content).
+            if from_set:
+                self._last_usable_generated = value
+            else:
+                now = time.monotonic()
+                source = self._mp_source()
+                if source != self._last_source:
+                    self._last_source = source
+                    self._source_changed_at = now
+                if now - self._source_changed_at >= _SOURCE_SETTLE_SECONDS:
+                    self._last_usable_generated = value
         else:
             ocf = picture_mode_ip_base(value)
             option = picture_mode_slug(ocf)
@@ -1197,10 +1382,30 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
         if not value:
             raise HomeAssistantError(f"Unknown picture mode '{option}'.")
         revision = self._begin_shared_write()
-        try:
-            applied = await client.async_set_picture_mode(
-                value, picture_mode_ip_variant(value, self._tv_value)
+        if option == PICTURE_MODE_GENERATED_OPTION:
+            # AI Customisation takes only the generated id the TV reports for
+            # what is on screen, and a switch/home-screen reading is one it
+            # never accepts for content. Send the freshly-learned id, but fall
+            # back to the last one that played, so a set during video survives
+            # a stale reading (#397). A Gen_ code has no HDR variant.
+            primary = value
+            fallback = (
+                self._last_usable_generated
+                if self._last_usable_generated and self._last_usable_generated != value
+                else None
             )
+        else:
+            variant = picture_mode_ip_variant(value, self._tv_value)
+            if variant:
+                # While HDR plays the TV reports e.g. StandardHDR and takes
+                # only that name for a standard mode — the plain name answers
+                # -32002 and flashes "function not available" on screen (#400).
+                # Send the suffixed variant first, the plain name as fallback.
+                primary, fallback = variant, value
+            else:
+                primary, fallback = value, variant
+        try:
+            applied = await client.async_set_picture_mode(primary, fallback)
         except SamsungIPControlAuthError as ex:
             self._mark_unavailable()
             notify_token_problem(
@@ -1218,20 +1423,30 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
             # input does not offer), not a transport fault: keep the entity
             # available so another choice can be made right away.
             if option == PICTURE_MODE_GENERATED_OPTION:
+                sent = primary if not fallback else f"{primary}, then {fallback}"
                 raise HomeAssistantError(
                     f"The TV refused picture mode '{option}' ({ex}). It takes "
                     "only the code it is reporting for what is on screen right "
-                    f"then, and the last one read was '{self._tv_value}'. Turn "
-                    "AI Customisation on from the TV's own AI Mode settings "
-                    "instead."
+                    f"then; the code sent was {sent}. Turn AI Customisation on "
+                    "from the TV's own AI Mode settings instead."
                 ) from ex
             raise HomeAssistantError(
                 f"The TV refused picture mode '{option}': {ex}"
             ) from ex
 
         if self._record_direct_result(revision):
-            self._apply_tv_value(applied)
+            self._apply_tv_value(applied, from_set=True)
             self._attr_available = True
+        # The per-mode picture numbers can start their settle time now: waiting
+        # for the shared state poll to notice would add up to its interval. (A
+        # switch made with the remote is only ever seen by that poll.)
+        settle = (
+            self.hass.data.get(DOMAIN, {})
+            .get(self._entry_id, {})
+            .get(DATA_PICTURE_MODE_SETTLE)
+        )
+        if settle is not None:
+            settle.switched(applied)
         clear_token_problem(self.hass, self._entry_id, METHOD_IP_CONTROL)
         self.async_write_ha_state()
 
@@ -1317,6 +1532,13 @@ class SamsungTVIPControlPictureModeSelect(_SharedIPSelect):
 _SPEAKER_BASE_OPTIONS = ("Internal", "AudioOut/Optical")
 
 
+class _OutputSetFromHA(NamedTuple):
+    """A device selected from HA, and what the channel named just before."""
+
+    named_before: str  # the output name the channel gave before the switch
+    device: str  # the device switched to
+
+
 class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
     """Speaker output select via IP Control (local).
 
@@ -1324,6 +1546,13 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
     the TV currently lists (e.g. an HDMI-eARC receiver) — discovered live via
     ``externalSpeakerControl``, so the receiver only appears while reachable.
     This is richer than SmartThings, whose app only offers internal/optical.
+
+    With several devices listed, "External" does not say which one is in use.
+    A 2023 S90C (QE65S90C, 23_PTM_QD_T09) with a soundbar on HDMI-eARC lists
+    three (Q-Symphony, Q-Series Soundbar(HDMI-eARC), Soundbar (Wi-Fi)) and
+    answers "External" on speakerSelectControl and getTVStates alike, so the
+    state was unknown. Its quick-settings channel names the output in use by
+    the same name as the device list, and that name resolves "External".
     """
 
     _attr_has_entity_name = True
@@ -1331,6 +1560,15 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
     _shared_field_name = "speakerSelect"
     _output_refresh_lock: asyncio.Lock | None = None
     _speaker_discovery_ready = False
+    _quick_settings: SamsungMobileBFF | None = None
+    _quick_settings_unsub: Callable[[], None] | None = None
+    # The output name the quick-settings channel last gave this entity.
+    _quick_output_seen: str | None = None
+    # A device selected from HA stands until the channel names something else,
+    # or until a read of the channel made after the switch has answered.
+    _output_set_from_ha: _OutputSetFromHA | None = None
+    # Counts the switches made from HA, so a read can tell it began after one.
+    _output_set_count = 0
 
     def __init__(
         self,
@@ -1349,7 +1587,7 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
         self._ip_control: SamsungIPControl | None = None
         self._ip_control_token: str | None = None
         self._attr_unique_id = f"{device_unique_id}_ip_control_speaker_select"
-        self._attr_name = "Speaker Select"
+        self._attr_translation_key = "speaker_select"
         self._attr_options = list(_SPEAKER_BASE_OPTIONS)
         self._attr_current_option: str | None = None
         self._attr_available = False
@@ -1429,13 +1667,24 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
 
         try:
             if option in self._external_devices:
+                named_before = self._quick_output_name()
                 revision = self._begin_shared_write()
                 await client.async_set_external_speaker(
                     option, self._external_devices[option]
                 )
+                self._output_set_from_ha = None
+                if (
+                    named_before is not None
+                    and named_before != option
+                    and self._quick_output_name() == named_before
+                ):
+                    self._output_set_from_ha = _OutputSetFromHA(named_before, option)
+                self._output_set_count += 1
             elif option in _SPEAKER_BASE_OPTIONS:
                 revision = self._begin_shared_write()
                 await client.async_set_speaker_select(option)
+                self._output_set_from_ha = None
+                self._output_set_count += 1
             else:
                 # The bare "External" placeholder (device list empty) — there
                 # is no target to switch to.
@@ -1481,6 +1730,7 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
 
     async def _read_output(self, *, force_getter: bool, discover: bool) -> None:
         self._bind_shared_reads()
+        self._bind_quick_settings()
         if not self._tv_normal_viewing():
             self._mark_unavailable()
             return
@@ -1558,12 +1808,17 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._bind_quick_settings()
         if not self.force_update:
             self._discovery_unsub = async_track_time_interval(
                 self.hass, self._request_discovery, SCAN_INTERVAL
             )
 
     async def async_will_remove_from_hass(self) -> None:
+        if self._quick_settings_unsub is not None:
+            self._quick_settings_unsub()
+            self._quick_settings_unsub = None
+        self._quick_settings = None
         if self._discovery_unsub is not None:
             self._discovery_unsub()
             self._discovery_unsub = None
@@ -1582,9 +1837,36 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
         if self._discovery_task is None or self._discovery_task.done():
             self._discovery_task = self.hass.async_create_task(self._async_discover())
 
+    def _output_needs_the_channel(self) -> bool:
+        """True while the output in use is a device only the channel can name."""
+        return (
+            len(self._external_devices) > 1
+            and self._attr_current_option not in _SPEAKER_BASE_OPTIONS
+        )
+
+    async def _read_quick_output(self) -> None:
+        """Read the output's name from the channel, in case it was not pushed.
+
+        A fresh read also ends the hold of a switch made from HA, unless
+        another switch was made while the read was on the wire.
+        """
+        client = self._quick_settings_client()
+        if client is None or not client.connected:
+            return
+        if not self._output_needs_the_channel() or not self._normal_viewing():
+            return
+        switches = self._output_set_count
+        if not await client.async_read_settings():
+            return
+        if self._output_set_count == switches:
+            self._output_set_from_ha = None
+        self._quick_output_seen = self._quick_output_name()
+        self._follow_channel()
+
     async def _async_discover(self) -> None:
         before = self._visible_value()
         await self._refresh_output(force_getter=False, discover=True)
+        await self._read_quick_output()
         if not self._shared_removed and before != self._visible_value():
             self.async_write_ha_state()
 
@@ -1596,12 +1878,92 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
         if not self._shared_removed:
             self.async_write_ha_state()
 
+    def _quick_settings_client(self) -> SamsungMobileBFF | None:
+        """The entry's quick-settings channel, created after this entity."""
+        data = getattr(self.hass, "data", None)
+        entry_data = data.get(DOMAIN, {}).get(self._entry_id) if data else None
+        if not isinstance(entry_data, dict):
+            return None
+        return entry_data.get(DATA_MOBILEBFF)
+
+    def _bind_quick_settings(self) -> None:
+        """Listen to the quick-settings channel once it and the entity exist."""
+        if not self.entity_id or self._shared_removed:
+            return
+        client = self._quick_settings_client()
+        if client is self._quick_settings:
+            return
+        if self._quick_settings_unsub is not None:
+            self._quick_settings_unsub()
+            self._quick_settings_unsub = None
+        self._quick_settings = client
+        self._output_set_from_ha = None
+        if client is not None:
+            self._quick_output_seen = client.sound_output
+            self._quick_settings_unsub = client.add_listener(
+                self._quick_settings_changed
+            )
+
+    def _quick_output_name(self) -> str | None:
+        client = self._quick_settings_client()
+        return client.sound_output if client is not None else None
+
+    def _named_external_device(self) -> str | None:
+        """The listed device the quick-settings channel names as in use.
+
+        None when the channel is absent, or names something that is not a
+        listed device (the TV speaker, in the menu language): "External" then
+        stays as unresolved as it was.
+        """
+        name = self._quick_output_name()
+        pending = self._output_set_from_ha
+        if pending is not None and name == pending.named_before:
+            # The channel has not followed a switch made from here yet.
+            name = pending.device
+        return name if name in self._external_devices else None
+
+    @callback
+    def _quick_settings_changed(self) -> None:
+        """The quick-settings channel reported a change (of any setting)."""
+        if self._shared_removed:
+            return
+        name = self._quick_output_name()
+        if name == self._quick_output_seen:
+            return
+        self._quick_output_seen = name
+        pending = self._output_set_from_ha
+        if pending is not None and name != pending.named_before:
+            self._output_set_from_ha = None
+        self._follow_channel()
+
+    def _follow_channel(self) -> None:
+        """Show the output the channel names, when the select can resolve it."""
+        if not self._attr_available or not self._normal_viewing():
+            return
+        before = self._visible_value()
+        if (name := self._named_external_device()) is not None:
+            # Measured on a Frame 2024 for other settings: pushed within a
+            # second of the change, ahead of the status poll. Not measured for
+            # the sound output on the S90C (QE65S90C, 23_PTM_QD_T09), which is
+            # why discovery also reads the channel again.
+            self._apply_speaker_value(name)
+        elif (raw := getattr(self, "_last_speaker_raw", None)) is not None:
+            self._apply_speaker_value(raw)
+        if before != self._visible_value() and self.entity_id:
+            self.async_write_ha_state()
+
     def _shared_output_usable(self, value: str) -> bool:
         current = resolve_speaker_select_option(value, self._external_devices)
         return (
             current in _SPEAKER_BASE_OPTIONS
             or current in self._external_devices
-            or (current == "External" and len(self._external_devices) <= 1)
+            or (
+                current == "External"
+                and (
+                    len(self._external_devices) <= 1
+                    or self._named_external_device() is not None
+                )
+            )
         )
 
     def _apply_speaker_value(self, value: str) -> None:
@@ -1614,6 +1976,8 @@ class SamsungTVIPControlSpeakerSelect(_SharedIPSelect):
             return
         if current == "External" and len(self._external_devices) == 1:
             current = next(iter(self._external_devices))
+        elif current == "External":
+            current = self._named_external_device() or current
         self._attr_current_option = current
         self._attr_available = True
         self._rebuild_options()
@@ -1667,7 +2031,7 @@ class SamsungTVSTMediaOutputSelect(SelectEntity):
         self._device_id = device_id
         self._session = session
         self._attr_unique_id = f"{device_unique_id}_st_media_output"
-        self._attr_name = "Speaker Select"
+        self._attr_translation_key = "speaker_select"
         self._attr_options: list[str] = []
         self._attr_current_option: str | None = None
         # Cooldown: skip polls briefly after a change (cloud lags behind).
@@ -1811,6 +2175,8 @@ class SamsungTVMatteSelectBase(SelectEntity):
         self._device_unique_id = device_unique_id
         self._attr_options: list[str] = []
         self._attr_current_option: str | None = None
+        # (matte_id, monotonic time) of the matte this select just applied.
+        self._pending_matte: tuple[str, float] | None = None
         # Poll (default 30s): async_update reads the Frame Art sensor's
         # already-published current_matte_id — no extra TV traffic — so a matte
         # changed on the TV or through the sibling select syncs by itself.
@@ -1856,7 +2222,37 @@ class SamsungTVMatteSelectBase(SelectEntity):
             return
         matte_id = state.attributes.get("current_matte_id")
         if isinstance(matte_id, str) and matte_id:
+            if self._sensor_behind_pending(matte_id):
+                return
             self._parse_matte_id(matte_id)
+
+    def _sensor_behind_pending(self, matte_id: str) -> bool:
+        """True while the sensor still shows the matte from before our change."""
+        if self._pending_matte is None:
+            return False
+        pending, since = self._pending_matte
+        if (
+            matte_id.lower() == pending
+            or time.monotonic() - since > MATTE_PENDING_GRACE
+        ):
+            self._pending_matte = None
+            return False
+        return True
+
+    async def _async_apply_option(
+        self, option: str, content_id: str, new_matte_id: str
+    ) -> None:
+        """Show the choice at once, apply it, and roll back if the TV fails."""
+        previous = self._attr_current_option
+        self._attr_current_option = option
+        self.async_write_ha_state()
+        try:
+            await self._apply_matte(content_id, new_matte_id)
+        except Exception:
+            self._attr_current_option = previous
+            self.async_write_ha_state()
+            raise
+        self._pending_matte = (new_matte_id.lower(), time.monotonic())
 
     def _frame_art_sensor_state(self):
         """Return the Frame Art sensor's HA state object, or None."""
@@ -1944,9 +2340,7 @@ class SamsungTVMatteTypeSelect(SamsungTVMatteSelectBase):
 
             new_matte_id = f"{option}_{color_part}" if option != "none" else "none"
 
-            await self._apply_matte(content_id, new_matte_id)
-            self._attr_current_option = option
-            self.async_write_ha_state()
+            await self._async_apply_option(option, content_id, new_matte_id)
             _LOGGER.debug(
                 "Matte type changed to %s (full id: %s)", option, new_matte_id
             )
@@ -2005,9 +2399,7 @@ class SamsungTVMatteColorSelect(SamsungTVMatteSelectBase):
 
             new_matte_id = f"{type_part}_{option}"
 
-            await self._apply_matte(content_id, new_matte_id)
-            self._attr_current_option = option
-            self.async_write_ha_state()
+            await self._async_apply_option(option, content_id, new_matte_id)
             _LOGGER.debug(
                 "Matte color changed to %s (full id: %s)", option, new_matte_id
             )
@@ -2070,21 +2462,40 @@ class SamsungTVArtMotionSelectBase(SelectEntity):
         published state + ``art_mode_status`` attribute instead of issuing our
         own TV request, so this never adds traffic to a TV that's off.
         """
-        ent_reg = er.async_get(self.hass)
-        mp_id = None
-        for entity in er.async_entries_for_config_entry(ent_reg, self._entry.entry_id):
-            if entity.domain == "media_player":
-                mp_id = entity.entity_id
-                break
-        if not mp_id:
-            return False  # unknown → don't suppress
-        state = self.hass.states.get(mp_id)
+        state = self._media_player_state()
         if state is None:
-            return False
+            return False  # unknown → don't suppress
         if state.state not in (STATE_OFF, "unavailable"):
             return False  # TV is on
         # media_player off/unavailable → TV off UNLESS Art Mode is active
         return state.attributes.get("art_mode_status") != "on"
+
+    def _tv_on_outside_art_mode(self) -> bool:
+        """True when the TV is on and reports, positively, Art Mode off.
+
+        These are Art Mode settings: a Frame showing an input or an app does not
+        answer get_artmode_settings, so each 30 s poll waited for its timeout.
+        Three such selects tripped the art channel's wedge breaker every few
+        minutes for hours while a streaming app was on screen, with a warning
+        each time and "Update ... is taking over 10 seconds" twice a minute.
+        The same gate the Frame Art coordinator already applies to its art-only
+        reads (#273). Only an explicit "off" counts: an unknown status still
+        polls, so the values are read on a TV that never reports one.
+        """
+        state = self._media_player_state()
+        return (
+            state is not None
+            and state.state not in (STATE_OFF, "unavailable")
+            and state.attributes.get("art_mode_status") == "off"
+        )
+
+    def _media_player_state(self):
+        """The published state of this TV's media player, or None."""
+        ent_reg = er.async_get(self.hass)
+        for entity in er.async_entries_for_config_entry(ent_reg, self._entry.entry_id):
+            if entity.domain == "media_player":
+                return self.hass.states.get(entity.entity_id)
+        return None
 
     async def _async_set(self, option: str) -> None:
         """To be implemented by subclass: call the matching art_api setter."""
@@ -2103,8 +2514,9 @@ class SamsungTVArtMotionSelectBase(SelectEntity):
     async def async_update(self) -> None:
         # Don't touch the art channel while the TV is off: it's pointless (the
         # art-app is asleep) and the constant overnight polling can wedge the
-        # art-app by morning. Keep the last known value instead.
-        if self._tv_powered_off():
+        # art-app by morning. Nor while the TV shows an input or an app: the
+        # art-app does not answer then. Keep the last known value instead.
+        if self._tv_powered_off() or self._tv_on_outside_art_mode():
             return
         try:
             item = await self._art_api.get_artmode_settings(self._setting_name)
@@ -2125,7 +2537,7 @@ class SamsungTVArtMotionSensitivitySelect(SamsungTVArtMotionSelectBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._attr_unique_id = f"{self._device_unique_id}_art_motion_sensitivity"
-        self._attr_name = "Motion Sensitivity"
+        self._attr_translation_key = "art_motion_sensitivity"
 
     async def _async_set(self, option: str) -> None:
         await self._art_api.set_motion_sensitivity(option)
@@ -2159,7 +2571,7 @@ class SamsungTVArtBrightnessSensorSelect(SamsungTVArtMotionSelectBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._attr_unique_id = f"{self._device_unique_id}_art_brightness_sensor"
-        self._attr_name = "Brightness Sensor"
+        self._attr_translation_key = "art_brightness_sensor"
 
     async def _async_set(self, option: str) -> None:
         await self._art_api.set_brightness_sensor_setting(option)
@@ -2199,7 +2611,7 @@ class SamsungTVPictureModeSelect(SelectEntity):
         self._session = session
 
         self._attr_unique_id = f"{device_unique_id}_picture_mode"
-        self._attr_name = "Picture Mode"
+        self._attr_translation_key = "st_picture_mode"
         self._attr_options: list[str] = []
         self._attr_current_option: str | None = None
 
@@ -2710,11 +3122,22 @@ class SamsungTVQuickSettingSelect(SelectEntity):
         index = options.index(option)
         if layer.elements[index].dim:
             raise HomeAssistantError(f"The TV has '{option}' greyed out right now.")
-        if not await self._mobilebff.async_set_setting(self._layer_id, index):
+        result = await self._mobilebff.async_apply_setting(self._layer_id, index)
+        title = layer.elements[index].title or self._layer_id
+        if result == SETTING_UNREPORTED:
+            # The TV said "ok" and then reported nothing: a change that raises
+            # power use waits for OK on its screen (2026 Frame Pro AI Mode
+            # #404, S95D Game Mode #510). The entity follows the TV's own
+            # report, so it updates as soon as OK is pressed.
             raise HomeAssistantError(
-                f"The TV did not apply '{option}' "
-                f"({layer.elements[index].title or self._layer_id})."
+                f"The TV accepted '{option}' ({title}) but has not applied it: "
+                "it is most likely asking for confirmation on its screen "
+                '("may increase power consumption"). Press OK on the remote; '
+                "it applies at once. In an automation, mark this step "
+                "continue_on_error: true and send KEY_ENTER next."
             )
+        if result != SETTING_APPLIED:
+            raise HomeAssistantError(f"The TV did not apply '{option}' ({title}).")
         self._refresh()
         self.async_write_ha_state()
 
@@ -2785,7 +3208,23 @@ class SamsungTVSourceSelect(SelectEntity):
                 if isinstance(item, str) and item and item not in options:
                     options.append(item)
             source = state.attributes.get("source")
-            current = source if source in options else None
+            if source == DEFAULT_APP:
+                # "TV/HDMI" is the media player's placeholder for "a TV input,
+                # not identified" (no app in front, and no SmartThings or
+                # source-list entry naming the input). Promoted to an option it
+                # looked selectable, and select_source("TV/HDMI") matches no
+                # source, app or channel, so picking it did nothing (#409).
+                # No current option is the honest reading.
+                source = None
+            if isinstance(source, str) and source:
+                # The media player's current source is not always one of the
+                # presets (live TV, a channel, an app the home screen doesn't
+                # list). Show it anyway — a select whose current_option is not
+                # in its options reads "Unknown", so add it rather than leave
+                # the entity blank whenever nothing from the list is selected.
+                if source not in options:
+                    options.append(source)
+                current = source
             available = bool(options)
         if not options:
             # Keep the last list while the TV is off, so the entity's options
@@ -2831,3 +3270,38 @@ class SamsungTVSourceSelect(SelectEntity):
             {"entity_id": self._mp_entity_id, "source": option},
             blocking=True,
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# IP Control expert picture selects (ip_settings.py)
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class SamsungTVIPSettingSelect(IPSettingEntity, SelectEntity):
+    """An IP Control enum setting (Auto Motion Plus, apply-to-all-sources)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        """Initialize the select."""
+        super().__init__(*args, **kwargs)
+        setting: IPSetting = self._setting
+        self._to_tv = dict(setting.options or {})
+        self._from_tv = {tv: key for key, tv in self._to_tv.items()}
+        self._attr_options = list(self._to_tv)
+        self._attr_current_option = None
+
+    def _apply(self, value) -> None:
+        if value and value not in self._from_tv and self._setting.learn:
+            # A mode this model has beyond the base list (a sound mode such as
+            # Adaptive Sound): offered from now on, written back verbatim.
+            key = re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
+            if key and key not in self._to_tv:
+                self._to_tv[key] = value
+                self._from_tv[value] = key
+                self._attr_options = [*self._attr_options, key]
+        self._attr_current_option = self._from_tv.get(value) if value else None
+
+    async def async_select_option(self, option: str) -> None:
+        """Send the option to the TV."""
+        if option not in self._to_tv:
+            raise HomeAssistantError(f"Unknown option {option!r}")
+        await self._async_write(self._to_tv[option])

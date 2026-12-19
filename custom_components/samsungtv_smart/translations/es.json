@@ -2,10 +2,10 @@
   "config": {
     "step": {
       "user": {
-        "title": "SamsungTV Smart - Autenticación",
-        "description": "Elige cómo autenticarte con SmartThings.\n\nEstado OAuth: {oauth_status}",
+        "title": "Samsung TV Smart - Conexión",
+        "description": "Elige cómo conectar el televisor.\n\n**Solo local** no necesita cuenta: encendido, volumen, entradas, aplicaciones, ajustes de imagen y sonido y el modo Arte funcionan por tu red. SmartThings añade la medición de consumo, el sensor de luz ambiental y algunas funciones solo en la nube; su API requiere un plan de SmartThings, y puedes añadirlo más tarde con Reconfigurar.\n\nEstado OAuth: {oauth_status}",
         "data": {
-          "auth_method": "Método de autenticación"
+          "auth_method": "Conexión"
         }
       },
       "pick_implementation": {
@@ -19,17 +19,6 @@
           "host": "Dirección IP del televisor",
           "name": "Nombre del dispositivo",
           "use_ha_name_for_ws": "Usar el nombre de ubicación de Home Assistant para WebSocket"
-        }
-      },
-      "manual": {
-        "title": "Configuración manual",
-        "description": "Introduce la dirección IP de tu televisor y las credenciales de SmartThings.\n\nPara crear un token de acceso personal, visita [SmartThings Tokens]({st_tokens_url})",
-        "data": {
-          "host": "Dirección IP del televisor",
-          "name": "Nombre del dispositivo",
-          "use_ha_name_for_ws": "Usar el nombre de ubicación de Home Assistant para WebSocket",
-          "api_key": "Token de acceso personal de SmartThings (PAT)",
-          "st_entry_unique_id": "O usar el token de la integración SmartThings"
         }
       },
       "st_integration": {
@@ -66,21 +55,71 @@
           "st_devices": "Dispositivo SmartThings",
           "device_id": "ID del dispositivo SmartThings"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigurar Samsung TV",
+        "description": "Elige qué cambiar para este televisor.",
+        "menu_options": {
+          "reconfigure_connection": "Conexión (dirección IP y puerto)",
+          "reconfigure_auth": "Autenticación (OAuth2 / SmartThings / solo local)",
+          "reconfigure_ip_control": "IP Control (encendido y emparejamiento fiables)",
+          "reconfigure_st_device": "Dispositivo SmartThings (volver a vincular tras una reparación)"
+        }
+      },
+      "reconfigure_connection": {
+        "title": "Conexión",
+        "description": "Actualiza la dirección IP del televisor y el puerto WebSocket. Usa 8001 salvo que tu televisor solo responda en el puerto SSL 8002.",
+        "data": {
+          "host": "Dirección IP del televisor",
+          "port": "Puerto"
+        }
+      },
+      "reconfigure_auth": {
+        "title": "Autenticación",
+        "description": "Elige cómo se autentica Home Assistant con este televisor. Para OAuth2, selecciónalo y envía: el inicio de sesión empieza automáticamente. Para la integración SmartThings, elige además una entrada existente abajo. Ambos métodos de SmartThings requieren un plan de pago de la API de SmartThings en tu cuenta Samsung; sin él, elige No SmartThings (local only).",
+        "data": {
+          "auth_method": "Método de autenticación",
+          "st_entry_unique_id": "Integración SmartThings"
+        }
+      },
+      "reconfigure_ip_control": {
+        "title": "IP Control",
+        "description": "IP Control proporciona un encendido/apagado fiable (incluso desde el modo Arte) sin SmartThings. Estado actual: {status}.\n\nMarca «Emparejar ahora» para (re)emparejar el televisor: debe estar ENCENDIDO en visualización normal con el mando IP habilitado. Los conmutadores de abajo aparecen una vez emparejado.",
+        "data": {
+          "pair_now": "Emparejar ahora",
+          "enable_ip_control": "Habilitar IP Control",
+          "ip_control_art_mode": "Cambiar el modo Arte mediante IP Control"
+        }
+      },
+      "reconfigure_ip_pair": {
+        "title": "Emparejar IP Control",
+        "description": "Empareja la interfaz IP Control del televisor.\n\nAntes de continuar:\n1. El televisor debe estar ENCENDIDO y en visualización NORMAL, no en modo Arte.\n2. Habilita el mando IP: Ajustes → Todos los ajustes → Conexión → Red → Ajustes de experto → Habilitar mando IP. En un Frame de 2026 solo está disponible cuando «Encender con dispositivo móvil» está activado en el mismo menú.\n\nAcepta la solicitud de autorización en el televisor cuando aparezca. Estado actual: {status}."
+      },
+      "local": {
+        "title": "Conexión local",
+        "description": "Introduce la dirección IP del televisor y un nombre. No se necesita cuenta de SmartThings. La primera vez, acepta la solicitud de conexión en la pantalla del televisor.",
+        "data": {
+          "host": "Dirección IP del televisor",
+          "name": "Nombre del dispositivo",
+          "use_ha_name_for_ws": "Usar el nombre de ubicación de Home Assistant para WebSocket"
+        }
       }
     },
     "error": {
       "invalid_host": "No se puede conectar al televisor. Comprueba la dirección IP y asegúrate de que el televisor está encendido.",
-      "only_key_or_st": "Proporciona únicamente un token de acceso personal O selecciona una integración SmartThings, no ambos.",
       "st_api_key_fail": "No se pudo obtener la clave API de la integración SmartThings.",
+      "st_entry_required": "Elige la integración SmartThings que quieres usar.",
       "wrong_api_key": "El token de SmartThings no es válido. Por favor, compruébalo e inténtalo de nuevo.",
       "st_device_not_found": "No se encontró ningún televisor Samsung con este identificador de dispositivo SmartThings.",
       "st_device_used": "Este dispositivo SmartThings ya está configurado.",
-      "not_successful": "No se pudo conectar al televisor. Asegúrate de que está encendido y acepta la solicitud de conexión cuando se muestre."
+      "not_successful": "No se pudo conectar al televisor. Asegúrate de que está encendido y acepta la solicitud de conexión cuando se muestre.",
+      "ip_control_pair_failed": "Falló el emparejamiento de IP Control. Asegúrate de que el televisor esté ENCENDIDO en visualización normal (no en modo Arte) y de que el mando IP esté habilitado en Ajustes, y vuelve a intentarlo.",
+      "ip_control_unreachable": "No se pudo contactar con el televisor en el puerto 1516: nada escucha ahí. Comprueba primero el mando IP: Ajustes → Todos los ajustes → Conexión → Red → Ajustes de experto → Mando IP. En un Frame de 2026 el puerto permanece cerrado hasta que se activa, y la opción solo está disponible cuando «Encender con dispositivo móvil» está activado en el mismo menú. Si el mando IP está activado y el puerto sigue cerrado, lo más probable es que este modelo no tenga servidor IP Control: es una función de Samsung ausente en muchos televisores, sobre todo en los más antiguos. Todo lo demás de la integración funciona sin ello; solo las entidades de retroiluminación, tono de color, calibración de imagen y reinicio lo necesitan.",
+      "ip_control_no_host": "No hay ningún host de televisor configurado para esta entrada."
     },
     "abort": {
       "already_configured": "Este televisor Samsung ya está configurado.",
       "unsupported_version": "Esta integración requiere Home Assistant {req_ver} o posterior. Estás usando la versión {run_ver}.",
-      "host_unique_id": "No se puede reconfigurar: el identificador único del televisor está basado en la dirección del host.",
       "oauth_failed": "La autenticación OAuth ha fallado. Por favor, inténtalo de nuevo.",
       "oauth_not_configured": "OAuth2 no está configurado.\n\nPor favor, añade las credenciales de SmartThings en:\n**Ajustes → Dispositivos y Servicios → Credenciales de aplicación**",
       "no_smartthings_integration": "No se encontró ninguna integración SmartThings. Por favor, configura SmartThings primero o usa otro método de autenticación.",
@@ -90,7 +129,9 @@
       "reauth_failed": "Error en la reautenticación.",
       "st_device_updated": "Dispositivo SmartThings actualizado. La integración se está recargando.",
       "st_not_configured": "SmartThings no está configurado para este televisor.",
-      "st_device_missing": "No se ha seleccionado ningún dispositivo SmartThings."
+      "st_device_missing": "No se ha seleccionado ningún dispositivo SmartThings.",
+      "reconfigure_successful": "Configuración actualizada.",
+      "ip_control_pair_successful": "IP Control emparejado correctamente. El token de acceso se ha guardado."
     },
     "create_entry": {
       "default": "{name} configurado correctamente"
@@ -109,6 +150,10 @@
           "show_channel_number": "Mostrar número de canal",
           "power_on_method": "Método de encendido",
           "show_adv_opt": "Mostrar opciones avanzadas"
+        },
+        "data_description": {
+          "use_st_status_info": "Usar el estado de encendido leído de SmartThings junto con la detección local. Esto decide si se usan los datos consultados, no si se llama a SmartThings: para hacer menos llamadas a la nube, ajusta los intervalos de SmartThings en las opciones avanzadas (0 con la TV encendida, 0 apagada) o vuelve a configurar la TV como solo local.",
+          "use_st_channel_info": "Usar el nombre y el número del canal leídos de SmartThings. Esto decide si se usan los datos consultados, no si se llama a SmartThings: para hacer menos llamadas a la nube, ajusta los intervalos de SmartThings en las opciones avanzadas (0 con la TV encendida, 0 apagada) o vuelve a configurar la TV como solo local."
         }
       },
       "menu": {
@@ -117,10 +162,13 @@
           "source_list": "Configurar fuentes",
           "app_list": "Configurar aplicaciones",
           "channel_list": "Configurar canales",
+          "channel_logo_map": "Configurar nombres de canales",
           "sync_ent": "Entidades sincronizadas",
           "init": "Opciones básicas",
           "adv_opt": "Opciones avanzadas",
-          "save_exit": "Guardar y salir"
+          "save_exit": "Guardar y salir",
+          "art_identify": "Identificación de obras de arte",
+          "art_folder_sync": "Sincronización de carpeta"
         }
       },
       "source_list": {
@@ -144,6 +192,13 @@
           "channel_list": "Lista de canales"
         }
       },
+      "channel_logo_map": {
+        "title": "Configurar nombres de canales",
+        "description": "Asocia los números de canal del sintonizador con los nombres que se mostrarán. Estos nombres se usan cuando SmartThings no proporciona un nombre de canal útil y para buscar el logotipo.",
+        "data": {
+          "channel_logo_map": "Número de canal y nombre"
+        }
+      },
       "sync_ent": {
         "title": "Entidades sincronizadas",
         "description": "Selecciona las entidades a sincronizar con el estado de alimentación del televisor.",
@@ -163,23 +218,72 @@
           "dump_apps": "Depuración: exportar lista de aplicaciones",
           "toggle_art_mode": "Botón de encendido alterna el modo Arte",
           "st_poll_on_interval": "Intervalo de SmartThings con TV encendida (s)",
+          "st_poll_off_interval": "Intervalo de SmartThings con TV apagada (s)",
           "content_list_interval": "Intervalo de actualización de la lista de obras (s)",
           "ip_control_poll_interval": "Intervalo de IP Control (s)",
-          "art_exit_source": "Fuente al salir del Art Mode"
+          "art_exit_source": "Fuente al salir del Art Mode",
+          "external_audio_entity": "Entidad de estado de barra de sonido o receptor externo",
+          "rest_app_list": "Aplicaciones adicionales a detectar",
+          "rest_app_poll_interval": "Intervalo de actualización de aplicaciones adicionales (s)",
+          "report_art_mode_as_off": "Informar del reproductor como apagado en modo Arte",
+          "art_on_non_frame": "Arte Frame en un televisor que no es Frame"
         },
         "data_description": {
-          "art_exit_source": "Entrada o aplicación a mostrar cuando el Art Mode se desactiva desde Home Assistant (switch Art Mode o art_set_artmode). Dejar vacío para mantener el comportamiento del TV: vuelve a la última fuente, a menudo TV (Samsung TV Plus) en una Frame. No se aplica al salir del Art Mode con el mando. Necesita una fuente que el TV pueda alcanzar: una lista detectada automáticamente desde SmartThings solo contiene claves ST_, que recurren a la tecla WebSocket equivalente (ST_HDMI3 -> KEY_HDMI3) cuando SmartThings no está disponible. Algunos modelos ignoran las teclas HDMI numeradas; el registro lo indica si el TV no cambió de entrada."
+          "art_exit_source": "Entrada o aplicación a mostrar cuando el Art Mode se desactiva desde Home Assistant (switch Art Mode o art_set_artmode). Dejar vacío para mantener el comportamiento del TV: vuelve a la última fuente, a menudo TV (Samsung TV Plus) en una Frame. No se aplica al salir del Art Mode con el mando. Necesita una fuente que el TV pueda alcanzar: una lista detectada automáticamente desde SmartThings solo contiene claves ST_, que recurren a la tecla WebSocket equivalente (ST_HDMI3 -> KEY_HDMI3) cuando SmartThings no está disponible. Algunos modelos ignoran las teclas HDMI numeradas; el registro lo indica si el TV no cambió de entrada.",
+          "external_audio_entity": "Opcional: usa un reproductor multimedia existente para obtener el volumen y el silencio reales mientras el televisor usa altavoces externos. Los controles del televisor no cambian. Déjalo vacío para usar las lecturas del televisor. No se añade ningún sondeo adicional. Selecciona la barra de sonido o el receptor reales, no un grupo ni otra entidad que refleje este televisor.",
+          "rest_app_list": "Asocia nombres visibles a ID nativos de aplicaciones Tizen para las que falten en la detección automática. Déjalo vacío para desactivar las comprobaciones REST de estado adicionales.",
+          "rest_app_poll_interval": "Las aplicaciones con una lectura reciente del rastreador normal no necesitan comprobaciones adicionales. Las demás se actualizan cada 30 segundos de forma predeterminada, con hasta 120 comprobaciones programadas por aplicación y hora. Los resultados se almacenan en caché entre actualizaciones; los cambios de fuente y los eventos del modo Arte pueden actualizar antes. Una lista de aplicaciones vacía no añade peticiones.",
+          "report_art_mode_as_off": "Opcional: informa de la obra de arte como apagada manteniendo art_mode_status activo. La visualización normal sigue encendida; el seguimiento del encendido físico y los controles del modo Arte continúan. Desactivado de forma predeterminada.",
+          "art_on_non_frame": "Opcional: habilita el modo Arte para un televisor que se declara no Frame pero ejecuta la aplicación de arte, como el Micro RGB R95H de 2026. Se consulta la versión al canal de la aplicación de arte y las entidades del modo Arte se crean solo si responde. Ten el televisor encendido la primera vez. Desactivado de forma predeterminada.",
+          "toggle_art_mode": "Solo televisores Frame. Cuando se usa la acción de alternar (toggle) del reproductor multimedia, cambia entre TV y modo Arte en lugar de apagar, como una pulsación corta del botón de encendido del mando de la Frame: desde el modo Arte vuelve a la TV, mientras se ve la TV pasa al modo Arte, y desde el modo de espera enciende el televisor. Encender, apagar y el interruptor Power no se ven afectados.",
+          "st_poll_off_interval": "Con qué frecuencia se consulta SmartThings mientras la TV está apagada; para Home Assistant eso incluye una Frame mostrando arte. 0 = nunca: el encendido solo se detecta en local, así que mantén un valor mayor que 0 si el WebSocket local de la TV no es accesible y es SmartThings quien detecta el encendido. Si no, 30–3600 s (300 por defecto; los valores por debajo de 30 cuentan como 30). Cada llamada cuenta para tu plan de API de SmartThings: a 30 s son unas 2.880 llamadas al día por TV, a 300 s unas 288.",
+          "st_poll_on_interval": "Con qué frecuencia se consulta SmartThings mientras la TV está encendida. 0 = solo una vez en cada encendido: entonces se leen las listas y los valores de fuente, modo de imagen y modo de sonido, y se omite el comando de actualización (aproximadamente una vez por minuto). Salir del modo arte cuenta como un encendido. El encendido se detecta mediante el WebSocket local de la TV, así que mantén un valor mayor que 0 si no es accesible. Lo que se cambie con el mando u otra app mientras la TV está encendida (modo de imagen, modo de sonido, entrada) solo aparecerá en el siguiente encendido; encendido/apagado, volumen y entrada siguen llegando por los canales locales. Si no, 5–600 s (30 por defecto; los valores por debajo de 5 cuentan como 5). Cada llamada cuenta para tu plan de API de SmartThings: a 30 s, una hora de TV son unas 120 consultas de estado más unos 60 comandos de actualización."
         }
       },
       "save_exit": {
         "title": "Guardar configuración"
+      },
+      "art_identify": {
+        "title": "Identificación de obras de arte",
+        "description": "Identifica la obra de arte mostrada en el televisor Frame mediante búsqueda inversa de imágenes (Google Vision) confirmada por un LLM. Todos los campos son opcionales salvo el conmutador; deja una clave en blanco para conservar la guardada anteriormente.",
+        "data": {
+          "art_identify_enable": "Habilitar la identificación de obras de arte",
+          "art_vision_api_key": "Clave de API de Google Cloud Vision",
+          "art_llm_provider": "Proveedor de LLM",
+          "art_llm_api_key": "Clave de API del LLM (Anthropic, OpenAI o Gemini)",
+          "art_llm_model": "Modelo de LLM (en blanco = predeterminado del proveedor)",
+          "art_identify_personal": "Identificar también fotos personales (normalmente desactivado)"
+        }
+      },
+      "art_folder_sync": {
+        "title": "Sincronización de carpeta",
+        "description": "Mantiene una carpeta de imágenes reflejada en Mis fotos. Mientras la TV está en modo Arte, la carpeta se revisa cada pocos minutos: las imágenes nuevas o modificadas se suben y las obras cuyo archivo salió de la carpeta se eliminan. Home Assistant recuerda lo que subió, así que una carpeta de solo lectura (NAS, montaje de medios) funciona. Una carpeta vacía o ilegible (recurso no montado) nunca elimina nada.",
+        "data": {
+          "art_folder_sync": "Activar la sincronización de carpeta",
+          "art_folder_path": "Carpeta (ruta absoluta, p. ej. /media/Frame)",
+          "art_folder_matte": "Paspartú de las imágenes subidas (none = ninguno)",
+          "art_folder_portrait_fill": "Imágenes verticales",
+          "art_folder_delete": "Qué eliminar de Mis fotos",
+          "art_folder_slideshow": "Mantener la presentación de la TV en Mis fotos",
+          "art_folder_shuffle": "Presentación aleatoria",
+          "art_folder_interval": "Revisar la carpeta cada"
+        },
+        "data_description": {
+          "art_folder_portrait_fill": "Sin paspartú, el Frame amplía una foto vertical al ancho de la pantalla y recorta la parte superior e inferior. Fondo desenfocado o barras negras la envían entera, centrada en una imagen a pantalla completa. Al cambiarlo solo se vuelven a subir las imágenes afectadas. No se aplica con paspartú.",
+          "art_folder_delete": "Solo imágenes sincronizadas: las subidas de otra forma se quedan. Todo: Mis fotos muestra exactamente la carpeta, y las fotos enviadas desde el móvil se eliminan.",
+          "art_folder_slideshow": "La TV rota las imágenes ella misma. Mantener = no tocar el ajuste de la presentación."
+        }
       }
     },
     "error": {
+      "invalid_channel_logo_map": "Introduce números y nombres de canal que no estén vacíos.",
       "invalid_tv_list": "Formato no válido. Por favor, usa el formato JSON correcto.",
       "ip_control_no_host": "No hay ninguna dirección de host configurada para este televisor.",
       "ip_control_pair_failed": "Error de emparejamiento. Asegúrate de que el televisor esté encendido y en visualización normal (no en modo Arte), y de que IP Remote esté activado, luego inténtalo de nuevo.",
-      "ip_control_unreachable": "No se puede conectar con el televisor en el puerto 1516: no hay nada escuchando ahí. Por tanto, ni el estado del televisor ni el ajuste IP Remote son la causa. Es probable que este modelo no admita IP Control. Solo dependen de él las entidades de retroiluminación, tono de color, calibración de imagen y reinicio."
+      "ip_control_unreachable": "No se pudo contactar con el televisor en el puerto 1516: nada escucha ahí. Comprueba que el mando IP esté activado (Ajustes → Todos los ajustes → Conexión → Red → Ajustes de experto; en un Frame de 2026 solo está disponible cuando «Encender con dispositivo móvil» está activado). Si está activado y el puerto sigue cerrado, lo más probable es que este modelo no admita IP Control. Solo dependen de él las entidades de retroiluminación, tono de color, calibración de imagen y reinicio.",
+      "invalid_rest_app_list": "Introduce nombres visibles e ID de aplicación nativos únicos usando letras, dígitos, puntos, guiones bajos o guiones.",
+      "folder_required": "Indica la carpeta que quieres sincronizar.",
+      "folder_not_found": "Home Assistant no encuentra esa carpeta."
     }
   },
   "application_credentials": {
@@ -194,6 +298,18 @@
     "oauth_auth_failed": {
       "title": "Error de autenticación de SmartThings para {device_name}",
       "description": "Home Assistant no pudo renovar el token de acceso de SmartThings para **{device_name}**. El token de actualización ya no es válido, lo que puede ocurrir cuando el token se revoca, caduca o SmartThings lo rota.\n\nLas funciones basadas en SmartThings (estado de encendido, modo de imagen, selección de fuente) no funcionarán hasta que vuelvas a conectarte.\n\nPara solucionarlo, ve a **Ajustes → Dispositivos y servicios → Samsung TV Smart**, selecciona la entrada afectada, elige **Reconfigurar** e inicia sesión con Samsung de nuevo."
+    },
+    "legacy_art_camera": {
+      "title": "Cámara sobre la antigua imagen Frame Art de {device_name}",
+      "description": "Estas cámaras siguen apuntando a la antigua ubicación de la obra actual en `www`, que ya no se usa: **{cameras}**.\n\nDesde la 9.6.0 las imágenes Frame Art ya no están en `www`, donde Home Assistant las servía a cualquiera sin iniciar sesión. Para mantener una cámara de la obra actual:\n\n- usa la cámara **Obra actual** que {device_name} ofrece ahora y elimina la antigua; o\n- en una cámara Local File, cambia su ruta a `{new_path}`.\n\nUna Generic Camera no puede simplemente apuntar a otro sitio (la nueva dirección lleva un token que cambia en cada reinicio): usa la cámara **Obra actual**.\n\nEsta reparación desaparece cuando ninguna cámara apunta ya a la antigua ubicación (se comprueba al iniciar la integración)."
+    },
+    "legacy_art_folder_watcher": {
+      "title": "Folder Watcher en la antigua carpeta Frame Art",
+      "description": "Estas entradas de Folder Watcher siguen vigilando la antigua carpeta Frame Art en `www`, que ya no se usa: **{watchers}**.\n\nDesde la 9.6.0 las imágenes Frame Art ya no están en `www`, donde Home Assistant las servía a cualquiera sin iniciar sesión. La carpeta de un Folder Watcher no se puede cambiar después de crearlo, así que:\n\n- si solo actualizaba una galería al llegar miniaturas, **elimínalo**: los sensores de carpeta de la integración (`…_personal`, `…_store`, `…_other`) siguen la nueva carpeta por sí solos;\n- si una automatización lo necesita, elimínalo y vuelve a añadirlo en la nueva carpeta, dentro de `{new_root}`. Añade antes `{new_root}` a `allowlist_external_dirs` en `configuration.yaml`, o Folder Watcher rechazará la carpeta.\n\nNo vuelvas a crear la antigua carpeta `www/frame_art` ni la enlaces con la nueva: tus fotos volverían a poder descargarse sin iniciar sesión.\n\nEsta reparación desaparece cuando ningún Folder Watcher vigila ya la antigua carpeta (se comprueba al iniciar la integración)."
+    },
+    "pat_no_longer_supported": {
+      "title": "El token de acceso personal de SmartThings ya no es compatible para {device_name}",
+      "description": "**{device_name}** está configurado con un token de acceso personal (PAT) de SmartThings. Samsung ya no acepta estos tokens sin un plan de pago de la API de SmartThings, así que la integración ha dejado de usarlo: el televisor funciona ahora solo con sus canales locales (WebSocket, IP Control, ajustes rápidos).\n\nTodos los métodos de SmartThings (OAuth2 o un enlace a la integración SmartThings) requieren ahora un plan de pago de la API de SmartThings en tu cuenta Samsung. Sin él:\n\n1. Ve a **Ajustes → Dispositivos y servicios → Samsung TV Smart**, abre esta entrada, elige **Reconfigurar → Autenticación** y luego **No SmartThings (local only)**.\n2. En las opciones de la entrada, ajusta **Método de encendido** a **Wake-on-LAN** o **IP Control**.\n\nEsta reparación desaparece cuando la entrada ya no usa un token de acceso personal."
     }
   },
   "entity": {
@@ -268,11 +384,122 @@
           "intelligent": "Optimización IA",
           "ai_customization": "Personalización IA"
         }
+      },
+      "qs_sound_mode": {
+        "name": "Modo de sonido"
+      },
+      "qs_ai_mode": {
+        "name": "Modo IA"
+      },
+      "qs_energy_saving_solution": {
+        "name": "Solución de ahorro de energía"
+      },
+      "qs_sleep_timer": {
+        "name": "Temporizador de apagado"
+      },
+      "qs_game_mode": {
+        "name": "Modo Juego"
+      },
+      "qs_picture_clarity": {
+        "name": "Claridad de imagen"
+      },
+      "qs_contrast_enhancer": {
+        "name": "Mejora del contraste"
+      },
+      "qs_color_tone": {
+        "name": "Tono de color"
+      },
+      "qs_color_space": {
+        "name": "Espacio de color"
+      },
+      "qs_digital_audio_format": {
+        "name": "Formato de salida de audio digital"
+      },
+      "source": {
+        "name": "Fuente"
+      },
+      "ip_auto_motion_plus": {
+        "name": "Auto Motion Plus",
+        "state": {
+          "off": "Desactivado",
+          "auto": "Automático",
+          "custom": "Personalizado"
+        }
+      },
+      "ip_apply_picture_settings": {
+        "name": "Aplicar ajustes de imagen",
+        "state": {
+          "current_source": "Fuente actual",
+          "all_sources": "Todas las fuentes"
+        }
+      },
+      "ip_peak_brightness": {
+        "name": "Brillo máximo",
+        "state": {
+          "off": "Desactivado",
+          "medium": "Medio",
+          "high": "Alto"
+        }
+      },
+      "ip_contrast_enhancer": {
+        "name": "Mejora del contraste (IP Control)",
+        "state": {
+          "off": "Desactivado",
+          "low": "Bajo",
+          "high": "Alto"
+        }
+      },
+      "ip_hdr_tone_mapping": {
+        "name": "Mapeo de tonos HDR",
+        "state": {
+          "active": "Activo",
+          "static": "Estático"
+        }
+      },
+      "ip_sound_mode": {
+        "name": "Modo de sonido (IP Control)",
+        "state": {
+          "standard": "Estándar",
+          "amplify": "Amplificar"
+        }
+      },
+      "ip_color_tone": {
+        "name": "Tono de color (IP Control)"
+      },
+      "speaker_select": {
+        "name": "Selección de altavoz"
+      },
+      "art_motion_sensitivity": {
+        "name": "Sensibilidad al movimiento"
+      },
+      "art_brightness_sensor": {
+        "name": "Sensor de brillo"
+      },
+      "st_picture_mode": {
+        "name": "Modo de imagen"
       }
     },
     "switch": {
       "art_mode": {
         "name": "Modo artístico"
+      },
+      "power": {
+        "name": "Encendido"
+      },
+      "ip_auto_hdr_remastering": {
+        "name": "Remasterización HDR automática"
+      },
+      "ip_brightness_optimization": {
+        "name": "Optimización del brillo"
+      },
+      "ip_motion_lighting": {
+        "name": "Iluminación por movimiento"
+      },
+      "ip_auto_power_saving": {
+        "name": "Ahorro de energía automático"
+      },
+      "ip_energy_saving_solution": {
+        "name": "Solución de ahorro de energía (IP Control)"
       }
     },
     "sensor": {
@@ -282,6 +509,531 @@
           "landscape": "Horizontal",
           "portrait": "Vertical"
         }
+      },
+      "illuminance": {
+        "name": "Iluminancia"
+      },
+      "brightness_intensity": {
+        "name": "Intensidad de brillo"
+      },
+      "ip_input_source": {
+        "name": "Fuente de entrada"
+      },
+      "ip_picture_mode": {
+        "name": "Modo de imagen"
+      },
+      "ip_sound_mode": {
+        "name": "Modo de sonido"
+      },
+      "ip_picture_size": {
+        "name": "Tamaño de imagen"
+      },
+      "ip_mute": {
+        "name": "Silencio"
+      },
+      "ip_volume": {
+        "name": "Volumen"
+      },
+      "art_metadata": {
+        "name": "Metadatos de la obra"
+      },
+      "art_folder_personal": {
+        "name": "Fotos personales"
+      },
+      "art_folder_store": {
+        "name": "Art Store"
+      },
+      "art_folder_other": {
+        "name": "Otras obras"
+      },
+      "frame_art": {
+        "name": "Arte Frame"
+      },
+      "st_power": {
+        "name": "Potencia"
+      },
+      "st_energy": {
+        "name": "Energía"
+      },
+      "st_energy_difference": {
+        "name": "Diferencia de energía"
+      },
+      "st_power_energy": {
+        "name": "Energía de potencia"
+      },
+      "st_energy_saved": {
+        "name": "Energía ahorrada"
+      },
+      "ambient_light": {
+        "name": "Luz ambiental"
+      }
+    },
+    "number": {
+      "ip_gamma_bt1886": {
+        "name": "Gamma (BT.1886)"
+      },
+      "ip_backlight": {
+        "name": "Retroiluminación"
+      },
+      "ip_contrast": {
+        "name": "Contraste"
+      },
+      "ip_brightness": {
+        "name": "Brillo"
+      },
+      "ip_sharpness": {
+        "name": "Nitidez"
+      },
+      "ip_color": {
+        "name": "Color"
+      },
+      "ip_tint": {
+        "name": "Matiz"
+      },
+      "art_brightness": {
+        "name": "Brillo del modo Arte"
+      },
+      "art_color_temperature": {
+        "name": "Temperatura de color del modo Arte"
+      }
+    },
+    "camera": {
+      "art_current": {
+        "name": "Obra actual"
+      }
+    }
+  },
+  "services": {
+    "select_picture_mode": {
+      "name": "Seleccionar modo de imagen",
+      "description": "Envía al televisor Samsung la orden para cambiar el modo de imagen.",
+      "fields": {
+        "picture_mode": {
+          "name": "Modo de imagen",
+          "description": "Nombre del modo de imagen al que cambiar. Las opciones posibles están en el atributo de estado picture_mode_list. Se aplica mediante IP Control si está emparejado y el televisor lo admite, después mediante SmartThings y, por último, con una tecla del mando a distancia."
+        }
+      }
+    },
+    "start_hue_sync": {
+      "name": "Iniciar Hue Sync",
+      "description": "Inicia Philips Hue Sync. Si no hay ninguna sesión de sincronización en curso, abre primero la aplicación Hue Sync en el televisor."
+    },
+    "stop_hue_sync": {
+      "name": "Detener Hue Sync",
+      "description": "Detiene Philips Hue Sync en el televisor."
+    },
+    "send_text": {
+      "name": "Enviar texto",
+      "description": "Escribe un texto en un campo nativo de Tizen (la búsqueda de los ajustes, la barra de direcciones del navegador web integrado, un campo de contraseña Wi-Fi o de inicio de sesión), donde aparece en pantalla el teclado de Tizen. NO funciona en las pantallas de búsqueda de las aplicaciones de streaming (Netflix, YouTube, Prime...), que dibujan su propia cuadrícula de caracteres en lugar de un campo de texto de Tizen.",
+      "fields": {
+        "text": {
+          "name": "Texto",
+          "description": "El texto que se escribirá en el televisor."
+        }
+      }
+    },
+    "art_get_artmode": {
+      "name": "Obtener el estado del modo Arte",
+      "description": "Obtiene el estado actual del modo Arte del televisor Samsung Frame."
+    },
+    "art_set_artmode": {
+      "name": "Definir el estado del modo Arte",
+      "description": "Activa o desactiva el modo Arte en el televisor Samsung Frame.",
+      "fields": {
+        "enabled": {
+          "name": "Activado",
+          "description": "True para activar el modo Arte, False para desactivarlo"
+        }
+      }
+    },
+    "art_available": {
+      "name": "Obtener las obras disponibles",
+      "description": "Obtiene la lista de todas las obras disponibles en el televisor Samsung Frame.",
+      "fields": {
+        "category_id": {
+          "name": "ID de categoría",
+          "description": "Filtro de categoría opcional (MY-C0002 para Mis fotos, MY-C0004 para los favoritos)"
+        }
+      }
+    },
+    "art_get_current": {
+      "name": "Obtener la obra actual",
+      "description": "Obtiene información sobre la obra que se muestra actualmente."
+    },
+    "art_identify": {
+      "name": "Identificar la obra",
+      "description": "Identifica la obra que se muestra actualmente en un televisor Frame mediante búsqueda inversa de imágenes (Google Vision) confirmada por un LLM. Requiere configurar las opciones voluntarias de identificación de obras de arte. Devuelve los metadatos (usa una variable de respuesta). Los resultados se guardan en caché para cada obra.",
+      "fields": {
+        "force": {
+          "name": "Forzar actualización",
+          "description": "Ignora la caché y vuelve a ejecutar la identificación de esta obra."
+        }
+      }
+    },
+    "art_select_image": {
+      "name": "Seleccionar obra",
+      "description": "Selecciona y muestra una obra concreta.",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido de la obra (p. ej., SAM-F0206, MY_F0001)"
+        },
+        "category_id": {
+          "name": "ID de categoría",
+          "description": "ID de categoría opcional"
+        },
+        "show": {
+          "name": "Mostrar de inmediato",
+          "description": "Si es true, muestra la obra de inmediato"
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo cambia la obra cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para bucles de presentación que siguen en marcha con el televisor apagado."
+        }
+      }
+    },
+    "art_upload": {
+      "name": "Subir obra",
+      "description": "Sube un archivo de imagen al televisor Samsung Frame.",
+      "fields": {
+        "file_path": {
+          "name": "Ruta del archivo",
+          "description": "Ruta del archivo de imagen que se subirá"
+        },
+        "matte_id": {
+          "name": "Estilo de paspartú",
+          "description": "Estilo de paspartú, \"tipo_color\" (p. ej., modern_apricot, shadowbox_polar). Ambas partes deben existir en TU televisor: llama a art_get_matte_list para ver sus listas o consulta las opciones de los selectores \"Paspartú\" y \"Color del paspartú\". Un ID que el televisor no conozca se rechaza antes de la subida. Usa \"none\" para no poner paspartú."
+        },
+        "file_type": {
+          "name": "Tipo de archivo",
+          "description": "Tipo del archivo de imagen (png o jpg)"
+        },
+        "show": {
+          "name": "Mostrar de inmediato",
+          "description": "Muestra la obra en el televisor en cuanto se sube."
+        }
+      }
+    },
+    "art_upload_batch": {
+      "name": "Subir obras por lotes",
+      "description": "Sube todas las imágenes (jpg/png) de una carpeta al televisor Frame. Si se vuelve a ejecutar con la misma carpeta, solo se suben los archivos nuevos o modificados (un archivo oculto en cada carpeta registra lo que se ha subido), y las subidas se espacian para que los lotes grandes no fallen a medias. Devuelve los content_id subidos (usa una variable de respuesta).",
+      "fields": {
+        "folder": {
+          "name": "Carpeta",
+          "description": "Ruta absoluta de la carpeta de imágenes que se subirán."
+        },
+        "matte_id": {
+          "name": "Estilo de paspartú",
+          "description": "Estilo de paspartú (formato: tipo_color, p. ej., modern_apricot, shadowbox_polar)."
+        },
+        "throttle": {
+          "name": "Intervalo (segundos)",
+          "description": "Espera entre subidas. Los lotes grandes fallan si no se espacian."
+        },
+        "skip_unchanged": {
+          "name": "Omitir archivos sin cambios",
+          "description": "Omite los archivos ya subidos que no han cambiado desde la última ejecución."
+        },
+        "dedup": {
+          "name": "Omitir duplicados visuales",
+          "description": "Omite también un archivo que coincida visualmente con una obra que ya está en el televisor (comparado con las miniaturas descargadas). La coincidencia es estricta para evitar omisiones erróneas. Requiere haber descargado antes las miniaturas."
+        }
+      }
+    },
+    "art_delete": {
+      "name": "Eliminar obra",
+      "description": "Elimina del televisor una obra subida. Solo se puede eliminar el contenido subido por el usuario (MY-* o MY_*).",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido que se eliminará (debe empezar por MY- o MY_)"
+        }
+      }
+    },
+    "art_get_thumbnail": {
+      "name": "Obtener la miniatura de una obra",
+      "description": "Descarga la miniatura de una obra concreta. Las miniaturas se guardan en /config/.storage/samsungtv_smart/frame_art/, en subcarpetas organizadas (personal/, store/, other/). Se omite si el archivo ya existe, salvo que \"Forzar descarga\" esté activado. Funciona con todos los tipos de imágenes, incluidas las de Samsung Art Store.",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido de la obra (p. ej., MY_F0001 para las fotos personales, SAM-S* para Art Store)"
+        },
+        "force_download": {
+          "name": "Forzar descarga",
+          "description": "Vuelve a descargar el archivo aunque ya exista"
+        }
+      }
+    },
+    "art_get_thumbnails_batch": {
+      "name": "Descargar miniaturas por lotes",
+      "description": "Descarga las miniaturas de varias obras a la vez. Las organiza automáticamente en /config/.storage/samsungtv_smart/frame_art/personal/, /store/, /other/. Omite los archivos que ya existen (salvo que \"Forzar descarga\" esté activado). Todos los tipos de imágenes se admiten por igual: ¡NO se presupone nada sobre el DRM! Perfecto para galerías de Lovelace.",
+      "fields": {
+        "category_id": {
+          "name": "ID de categoría",
+          "description": "Filtro de categoría opcional (MY-C0002=Mis fotos, MY-C0004=Favoritos, MY-C0008=Todas). Déjalo vacío para todas las obras."
+        },
+        "favorites_only": {
+          "name": "Solo favoritos",
+          "description": "Actívalo para descargar SOLO las obras favoritas (déjalo DESACTIVADO para todas las obras)"
+        },
+        "personal_only": {
+          "name": "Solo fotos personales",
+          "description": "Actívalo para descargar SOLO las fotos que has subido (déjalo DESACTIVADO para todas las obras)"
+        },
+        "force_download": {
+          "name": "Forzar descarga",
+          "description": "Vuelve a descargar los archivos aunque ya existan (normalmente se omiten para ahorrar tiempo)"
+        }
+      }
+    },
+    "art_set_brightness": {
+      "name": "Definir el brillo del modo Arte",
+      "description": "Define el nivel de brillo de la pantalla en modo Arte. El valor de 0 a 100 se convierte a la escala de 1 a 10 del televisor.",
+      "fields": {
+        "brightness": {
+          "name": "Brillo",
+          "description": "Nivel de brillo (0-100, convertido a la escala de 1 a 10 del televisor)"
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo aplica el cambio cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para automatizaciones que no deben sacar al televisor de una aplicación o un menú."
+        }
+      }
+    },
+    "art_get_brightness": {
+      "name": "Obtener el brillo del modo Arte",
+      "description": "Obtiene el nivel de brillo actual de la pantalla en modo Arte. Devuelve tanto la escala del televisor (1-10) como la de la interfaz (0-100)."
+    },
+    "art_set_color_temperature": {
+      "name": "Definir la temperatura de color del modo Arte",
+      "description": "Define la temperatura de color de la pantalla en modo Arte. Rango de -5 a +5 (negativo = más cálida, 0 = neutra, positivo = más fría).",
+      "fields": {
+        "color_temperature": {
+          "name": "Temperatura de color",
+          "description": "Valor de la temperatura de color (-5 = la más cálida, 0 = neutra, +5 = la más fría)"
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo aplica el cambio cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para automatizaciones que no deben sacar al televisor de una aplicación o un menú."
+        }
+      }
+    },
+    "art_get_color_temperature": {
+      "name": "Obtener la temperatura de color del modo Arte",
+      "description": "Obtiene la temperatura de color actual de la pantalla en modo Arte."
+    },
+    "art_change_matte": {
+      "name": "Cambiar el paspartú de la obra",
+      "description": "Cambia el estilo de paspartú o marco de una obra.",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido de la obra"
+        },
+        "matte_id": {
+          "name": "ID de paspartú",
+          "description": "ID del estilo de paspartú (formato: tipo_color). Tipos: none, modernthin, modern, modernwide, flexible, shadowbox, panoramic, triptych, mix, squares. Colores: black, neutral, antique, warm, polar, sand, seafoam, sage, burgandy, navy, apricot, byzantine, lavender, redorange, skyblue, turquoise"
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo aplica el cambio cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para automatizaciones que no deben sacar al televisor de una aplicación o un menú."
+        }
+      }
+    },
+    "art_set_photo_filter": {
+      "name": "Definir el filtro de foto",
+      "description": "Aplica un efecto de filtro de foto a una obra.",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido de la obra"
+        },
+        "filter_id": {
+          "name": "ID de filtro",
+          "description": "Nombre del filtro que se aplicará"
+        }
+      }
+    },
+    "art_get_photo_filter_list": {
+      "name": "Obtener la lista de filtros de foto",
+      "description": "Obtiene la lista de filtros de foto disponibles."
+    },
+    "art_get_matte_list": {
+      "name": "Obtener la lista de paspartús",
+      "description": "Obtiene los tipos y colores de paspartú que admite este televisor. Devuelve datos de respuesta: llama a la acción con una variable de respuesta o ejecútala desde Herramientas para desarrolladores > Acciones para ver las listas."
+    },
+    "art_get_device_info": {
+      "name": "Obtener información del dispositivo Arte",
+      "description": "Lee los indicadores de capacidades de la aplicación Arte (sensor de movimiento, sensor de brillo, tono de color, resolución, tamaño de la memoria flash), la orientación del panel y el tipo de imagen del modo Arte. Devuelve datos de respuesta."
+    },
+    "art_set_picture_mode": {
+      "name": "Definir el modo de imagen del modo Arte",
+      "description": "Define el tipo de imagen del modo Arte (art_picture_mode en la aplicación Arte). El valor es un número propio de la plataforma del televisor: consulta el actual con art_get_device_info, o en el atributo art_picture_mode del sensor Arte Frame, antes de cambiarlo.",
+      "fields": {
+        "art_picture_mode": {
+          "name": "Modo de imagen del modo Arte",
+          "description": "Valor del tipo de imagen tal como lo indica el televisor"
+        }
+      }
+    },
+    "art_restart_app": {
+      "name": "Reiniciar la aplicación del modo Arte",
+      "description": "Detiene y vuelve a abrir la aplicación del modo Arte integrada en el televisor (org.tizen.art-app). Último recurso para un Frame cuya aplicación Arte ha dejado de responder, es decir, cuyo modo Arte ya no se alterna ni desde Home Assistant ni desde el mando del propio televisor. Es el equivalente por software de desconectar y volver a conectar la corriente, sin cortarla. EXPERIMENTAL: la aplicación Arte es una aplicación Tizen integrada y algunos modelos se niegan a detenerla, en cuyo caso el televisor acepta la orden y nada cambia. El panel puede quedarse en negro mientras la aplicación está detenida. La respuesta informa de la detención y del inicio por separado.",
+      "fields": {
+        "delay": {
+          "name": "Espera",
+          "description": "Segundos que se esperan entre detener la aplicación y volver a abrirla. Auméntalo si la aplicación vuelve en el mismo estado bloqueado."
+        }
+      }
+    },
+    "art_recover": {
+      "name": "Recuperar el canal del modo Arte",
+      "description": "Pulsa KEY_POWER una vez para reactivar un Frame cuyo canal del modo Arte se ha bloqueado: el socket se conecta, pero ms.channel.ready nunca llega y todas las solicitudes de arte agotan el tiempo de espera. En algunos Frame de 2020 es lo único que recupera la aplicación Arte (art_restart_app no hace nada en ellos). Pensado para televisores sin IP Control emparejado y para usarse desde tu propia automatización. ADVERTENCIA: KEY_POWER ALTERNA el modo Arte en un Frame; si se pulsa cuando el televisor ya está en modo Arte, el panel se apaga. Por eso el servicio se niega a actuar cuando el modo Arte ya está activado y cuando el televisor está apagado; solo actúa con un televisor encendido que no esté en modo Arte. Pulsa una vez, espera e informa de si el modo Arte ha vuelto.",
+      "fields": {
+        "delay": {
+          "name": "Espera",
+          "description": "Segundos que se esperan tras la pulsación antes de comprobar si el modo Arte se ha recuperado."
+        }
+      }
+    },
+    "art_set_favourite": {
+      "name": "Definir el estado de favorito",
+      "description": "Añade una obra a los favoritos o la quita de ellos.",
+      "fields": {
+        "content_id": {
+          "name": "ID de contenido",
+          "description": "El ID de contenido de la obra"
+        },
+        "status": {
+          "name": "Estado",
+          "description": "'on' para añadir a favoritos, 'off' para quitar"
+        }
+      }
+    },
+    "art_set_slideshow": {
+      "name": "Definir la presentación",
+      "description": "Configura los ajustes de la presentación de obras.",
+      "fields": {
+        "duration": {
+          "name": "Duración",
+          "description": "Intervalo de rotación. Elige un valor predefinido o introduce uno personalizado (p. ej., \"30\", \"30min\", \"180\") si tu modelo de Frame admite otras duraciones."
+        },
+        "shuffle": {
+          "name": "Aleatorio",
+          "description": "Activa el modo aleatorio"
+        },
+        "category_id": {
+          "name": "Categoría",
+          "description": "Qué se va a rotar. Elige una categoría de Mi colección o escribe el ID completo de una colección de Art Store para reproducirla (lo que hace \"Mostrar todo\" en el propio televisor): es el atributo current_category_id del sensor Arte Frame mientras se muestra una de sus obras, p. ej., STORE22_C0003_SC_477."
+        },
+        "sub_category_id": {
+          "name": "Subcategoría",
+          "description": "Se transmite tal cual como sub_category_id de la aplicación Arte. Déjalo vacío: un Frame de 2025 reproduce una colección solo con su ID completo en Categoría."
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo aplica el cambio cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para automatizaciones que no deben sacar al televisor de una aplicación o un menú."
+        }
+      }
+    },
+    "art_set_auto_rotation": {
+      "name": "Definir la rotación automática",
+      "description": "Configura la rotación automática de obras. Funcionalmente es idéntico a art_set_slideshow: ambos nombres de servicio son alias de la función de rotación de obras del televisor Frame; la integración dirige la solicitud a la API de Samsung a la que responda el televisor.",
+      "fields": {
+        "duration": {
+          "name": "Duración",
+          "description": "Intervalo de rotación. Elige un valor predefinido o introduce uno personalizado (p. ej., \"30\", \"30min\", \"180\") si tu modelo de Frame admite otras duraciones."
+        },
+        "shuffle": {
+          "name": "Aleatorio",
+          "description": "Activa el modo aleatorio"
+        },
+        "category_id": {
+          "name": "Categoría",
+          "description": "Qué se va a rotar. Elige una categoría de Mi colección o escribe el ID completo de una colección de Art Store para reproducirla (lo que hace \"Mostrar todo\" en el propio televisor): es el atributo current_category_id del sensor Arte Frame mientras se muestra una de sus obras, p. ej., STORE22_C0003_SC_477."
+        },
+        "sub_category_id": {
+          "name": "Subcategoría",
+          "description": "Se transmite tal cual como sub_category_id de la aplicación Arte. Déjalo vacío: un Frame de 2025 reproduce una colección solo con su ID completo en Categoría."
+        },
+        "wake": {
+          "name": "Encender el televisor",
+          "description": "Si es true (valor predeterminado), enciende el televisor y lo pone primero en modo Arte. Si es false, solo aplica el cambio cuando el modo Arte ya está en pantalla y, en caso contrario, no hace nada: para automatizaciones que no deben sacar al televisor de una aplicación o un menú."
+        }
+      }
+    },
+    "art_folder_sync": {
+      "name": "Sincronizar carpeta de arte",
+      "description": "Ejecuta ahora una sincronización (debe estar activada en las opciones). Devuelve lo que se subió y eliminó (usa una variable de respuesta).",
+      "fields": {
+        "redate_existing": {
+          "name": "Reenviar imágenes antiguas con la fecha de la foto",
+          "description": "Reenvía también las imágenes sincronizadas antes de la 9.14.0 cuya fecha en el televisor es la de la sincronización, para que el televisor muestre cuándo se tomó cada foto. Cada imagen reenviada recibe un nuevo ID de contenido: las selecciones, favoritos y automatizaciones que usan el ID antiguo la pierden."
+        }
+      }
+    }
+  },
+  "selector": {
+    "slideshow_duration": {
+      "options": {
+        "3min": "3 minutos",
+        "15min": "15 minutos",
+        "1h": "1 hora",
+        "12h": "12 horas",
+        "1d": "1 día",
+        "7d": "7 días",
+        "off": "Desactivado (detener la presentación)"
+      }
+    },
+    "art_category": {
+      "options": {
+        "2": "Mis fotos",
+        "4": "Favoritos",
+        "8": "Obras compradas / de la tienda"
+      }
+    },
+    "photo_filter": {
+      "options": {
+        "none": "Ninguno",
+        "mono": "Mono",
+        "original": "Original",
+        "ink": "Tinta",
+        "watercolor": "Acuarela",
+        "oil": "Óleo",
+        "pastel": "Pastel",
+        "posterize": "Posterizado",
+        "noir": "Noir",
+        "quartertone": "Cuarto de tono"
+      }
+    },
+    "favourite_status": {
+      "options": {
+        "on": "Añadir a favoritos",
+        "off": "Quitar de favoritos"
+      }
+    },
+    "art_folder_portrait_fill": {
+      "options": {
+        "none": "Sin cambios (el televisor las recorta)",
+        "blur": "Enteras, sobre fondo desenfocado",
+        "black": "Enteras, con barras negras"
+      }
+    },
+    "art_folder_delete": {
+      "options": {
+        "synced": "Solo las imágenes subidas por la sincronización",
+        "all": "Todo lo que en Mis fotos no está en la carpeta"
+      }
+    },
+    "art_folder_slideshow": {
+      "options": {
+        "keep": "Mantener (no cambiar)",
+        "3min": "3 minutos",
+        "15min": "15 minutos",
+        "1h": "1 hora",
+        "12h": "12 horas",
+        "1d": "1 día",
+        "7d": "7 días"
       }
     }
   }

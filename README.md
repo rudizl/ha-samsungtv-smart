@@ -1,6 +1,6 @@
 # SamsungTV Smart and Art Mode
 
-[![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+[![Marketplace](https://img.shields.io/badge/Marketplace-Custom-orange.svg)](https://www.home-assistant.io/integrations/marketplace/)
 [![Version](https://img.shields.io/github/v/release/TheFab21/ha-samsungtv-smart?style=flat&color=blue)](https://github.com/TheFab21/ha-samsungtv-smart/releases/latest)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-%3E%3D2025.6.0-green.svg)](https://www.home-assistant.io)
 [![License: LGPL v2.1](https://img.shields.io/badge/License-LGPL%20v2.1-yellow.svg)](https://www.gnu.org/licenses/lgpl-2.1)
@@ -8,7 +8,18 @@
 
 A custom integration for Home Assistant to control Samsung Smart TVs (Tizen OS), based on the excellent work of [ollo69/ha-samsungtv-smart](https://github.com/ollo69/ha-samsungtv-smart).
 
-Installed through HACS as a **custom repository** (it is not in the HACS default store) — see [Installation](#installation) for the two-step setup.
+Installed through the Home Assistant **Marketplace** as a **custom repository** (it is not in the default catalogue) — see [Installation](#installation) for the setup, or use this button:
+
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=TheFab21&repository=ha-samsungtv-smart&category=integration)
+
+(The Marketplace replaced HACS in Home Assistant 2026.11; on older versions it is still HACS.)
+
+> [!WARNING]
+> **9.6.0 — breaking change for Frame owners.** Frame Art pictures moved out of
+> `/config/www/frame_art/`, which Home Assistant served to anyone without login.
+> Cameras, cards, `folder` sensors or automations you set up on the old path or
+> on `/local/frame_art/...` must be updated. See
+> [RELEASE_NOTES_9.6.0.md](RELEASE_NOTES_9.6.0.md) for the checklist.
 
 If this project is useful to you, you can support its development:
 
@@ -20,6 +31,14 @@ speaks Samsung's local **IP Control** (JSON-RPC), so power, input, volume,
 picture calibration, speaker output and a reboot button work without the
 cloud — on 2020+ sets and on older ones, which use a different port that is
 tried automatically.
+
+Since 9.0 it also uses the TV's own **quick-settings channel**, the local one
+Samsung's SmartThings app talks to, which needs no pairing. Over it the
+picture mode list of the current input, the sound mode and ten quick settings
+are read and set locally, inputs and home-screen apps are opened locally, and
+the media player shows the icon of the app on screen. With IP Control
+alongside, **a Frame works day to day without SmartThings** — useful now that
+SmartThings API access is a paid plan.
 
 On a **Frame** it adds Art Mode proper: browse and upload artwork, mattes,
 slideshow, brightness and colour temperature, a gallery card and an upload
@@ -57,6 +76,7 @@ you can tune.
 - [Automations & Tips](#automations--tips)
 - [Troubleshooting](#troubleshooting)
   - [Integration not appearing in Add Integration](#integration-not-appearing-in-add-integration)
+  - [Power off only switches Art Mode (Frame 2024+)](#power-off-only-switches-art-mode-frame-2024)
   - [Art Mode won't turn on from standby (some 2020 Frames)](#art-mode-wont-turn-on-from-standby-some-2020-frames)
   - [Art Mode said ON but the screen stayed dark](#art-mode-said-on-but-the-screen-stayed-dark)
   - [SmartThings stops working: "Forbidden"](#smartthings-stops-working-forbidden-in-the-log)
@@ -73,14 +93,19 @@ you can tune.
 
 - Full Samsung Smart TV (Tizen OS) control via WebSocket
 - Power on/off, volume, source selection, app launching
+- **Local quick settings, no cloud** — picture mode (the real per-input list, FILMMAKER MODE included), sound mode and ten quick-setting selects, read and set over the TV's local quick-settings channel; a change made with the remote shows within a second
+- **Local inputs and apps** — inputs switch locally, the apps on the TV's home screen fill the source list and open locally, and the media player shows the icon of the app on screen
+- **Source `select` entity** mirroring the media player's source list (the Home Assistant mobile app's media dialog shows only the current source)
+- **IP Control (local JSON-RPC)** — power, input, channel number, absolute volume, picture calibration, speaker output, reboot and expert picture settings without SmartThings; 2019-and-earlier sets on their older port are tried automatically
 - SmartThings integration for enhanced status polling (channel info, picture mode, sound mode…)
 - Background Philips Hue Sync start/stop control on supported Samsung TVs
-- **Three SmartThings authentication methods**: OAuth2, Personal Access Token, or existing ST integration
+- **Two SmartThings authentication methods** (both need a paid SmartThings API plan): OAuth2, or a link to the existing SmartThings integration
 - **Samsung Frame TV Art Mode** — full artwork management via a dedicated async API
 - **Self-healing Art WebSocket** — auto-reconnect + a zombie-channel circuit breaker fix the long-standing "Art Mode turns off randomly, needs a reload" problem
 - **Artwork identification (opt-in)** — reverse image search (Google Vision) confirmed by an LLM (Claude / OpenAI / Gemini) shows the title, artist, date and bio of the art on your Frame, in 5 languages
 - New dedicated entities: Art Mode switch and Frame Art sensor
-- **Picture mode control** — `select` entity with dual-strategy (SmartThings API + WS fallback for HDMI inputs)
+- **Picture mode control** — `select` entity fed locally by the TV first, then SmartThings, then IP Control
+- **Power and energy sensors** (SmartThings) that fill the Energy dashboard correctly, including on TVs that report energy only per report window
 - **Audio output selection** — `select` entity for TV speaker / external / **Q-Symphony** when a compatible Samsung soundbar is paired
 - **Improved source detection** — REST fallback for Frame 2024 TVs where `supportedInputSources` returns empty; supports custom source names
 - **App name resolution** — unknown SmartThings app IDs are parsed and resolved to display names
@@ -100,8 +125,17 @@ you can tune.
 - Python packages (installed automatically): `websocket-client`, `wakeonlan`, `aiofiles`, `casttube`, `Pillow`, `pysmartthings>=6.0`
 - For Artwork Identification (optional): a Google Cloud Vision API key and an LLM API key (Anthropic, OpenAI or Gemini)
 - A Samsung Smart TV running **Tizen OS** (2016+), reachable on the local network
+- **Not supported: 2014 H-series and 2015 J-series TVs, and anything older**
+  (the series letter follows the size in the model name, e.g. UE40**H**7000,
+  UE55**J**6200). They have no WebSocket API on ports 8001/8002: their remote
+  protocol is an older, encrypted one, paired with a PIN shown on screen,
+  which this integration does not speak (some J models already run Tizen, but
+  use that same protocol). SmartThings does not cover them either. Use Home
+  Assistant's built-in
+  [Samsung Smart TV](https://www.home-assistant.io/integrations/samsungtv/)
+  integration instead, which supports their encrypted pairing.
 - **Home Assistant and the TV on the same subnet / VLAN.** Samsung's local WebSocket pairing (ports **8001/8002**) generally does **not** work across subnets or VLANs, *even when the ports are reachable and routed*. If HA and the TV must stay on separate networks, you need SNAT / IP masquerading so the TV sees the traffic as coming from a local address — see [Troubleshooting](#setup-wizard-loops-forever--mschanneltimeout-on-8002--mschannelunauthorized-on-8001).
-- For SmartThings features (optional): a Samsung account, a SmartThings-registered TV, and — since October 2026 — a paid SmartThings **Personal plan** for third-party API access. Everything local works without it; see [SmartThings Authentication](#smartthings-authentication)
+- For SmartThings features (optional): a Samsung account, a SmartThings-registered TV, and — from 4 November 2026, with keys deactivated on 15 December 2026 without one — a paid SmartThings **API plan**. Everything local works without it; see [SmartThings Authentication](#smartthings-authentication)
 
 ---
 
@@ -119,23 +153,23 @@ This fork is a drop-in replacement for ollo69's integration. Migration is straig
 
 1. **Remove ollo69's integration** for each TV via Settings → Integrations → SamsungTV Smart → Delete. Do not rename or remove any entities beforehand.
 
-2. **Uninstall ollo69 via HACS** — go to HACS → Integrations, find the ollo69 integration and remove it. Then **verify** that the `samsungtv_smart` folder is gone from your `config/custom_components/` directory (use File Editor or SSH). If it still exists, delete it manually.
+2. **Uninstall ollo69** — in the **Marketplace** (Settings → Marketplace → Installed; on HA before 2026.11, HACS → Integrations), find the ollo69 integration and remove it. Then **verify** that the `samsungtv_smart` folder is gone from your `config/custom_components/` directory (use File Editor or SSH). If it still exists, delete it manually.
 
-   > ⚠️ This step is critical: when migrating between two integrations sharing the same domain (`samsungtv_smart`), HACS can sometimes remove the newly installed files when uninstalling the old one. Always confirm the folder is absent before reinstalling.
+   > ⚠️ This step is critical: when migrating between two integrations sharing the same domain (`samsungtv_smart`), the store can sometimes remove the newly installed files when uninstalling the old one. Always confirm the folder is absent before reinstalling.
 
 3. **Restart Home Assistant** before proceeding. This ensures the old domain is fully cleared from HA's internal registry.
 
-4. **Install this fork** via HACS (add `https://github.com/TheFab21/ha-samsungtv-smart` as a custom repository, see [Installation](#installation)), then restart Home Assistant again.
+4. **Install this fork** via the Marketplace (add `TheFab21/ha-samsungtv-smart` as a custom repository, see [Installation](#installation)), then restart Home Assistant again.
 
 5. **Verify files are on disk** before trying to add the integration:
    ```bash
    ls /config/custom_components/samsungtv_smart/
    ```
-   If the folder is missing or empty despite HACS showing the integration as "Downloaded", use the HACS 3-dot menu → **Redownload** to force a fresh install.
+   If the folder is missing or empty despite the store showing the integration as "Downloaded", redownload it (Marketplace: open the entry → ⋮ → **Redownload**; HACS: 3-dot menu → **Redownload**) to force a fresh install.
 
 6. **Add each TV** using the badge below or via Settings → Devices & Services → + Add Integration → search **SamsungTV Smart**. Use the **exact same device name** as before — this preserves your entity IDs (e.g. `media_player.living_room_tv`).
 
-7. **Re-enter your SmartThings credentials** when prompted. OAuth2 is recommended for a maintenance-free setup (see [SmartThings Authentication](#smartthings-authentication)).
+7. **Choose how to connect**: **Local only (no SmartThings)** needs no account. SmartThings (OAuth2, or a link to the SmartThings integration) needs a paid SmartThings API plan, and ollo69's Personal Access Token is no longer accepted (see [SmartThings Authentication](#smartthings-authentication)).
 
 8. **Restore your source, app, and channel lists** via Settings → Integrations → SamsungTV Smart → Configure for each TV. The format is identical to ollo69.
 
@@ -145,20 +179,31 @@ This fork is a drop-in replacement for ollo69's integration. Migration is straig
 
 - **Art Mode**: use the dedicated `switch.<tv_name>_art_mode` entity to toggle Art Mode instead of the `set_art_mode` service. The switch is more reliable and works consistently across all Frame TV models, including multi-TV setups.
 - **Picture mode**: a new `select.<tv_name>_picture_mode` entity is available. If you had automations calling `samsungtv_smart.select_picture_mode`, they continue to work.
-- **SmartThings authentication**: OAuth2 is now available and strongly recommended over Personal Access Tokens (PATs expire after 24 hours).
+- **SmartThings authentication**: OAuth2 or a link to the SmartThings integration. Personal Access Tokens are no longer supported (since 9.13.0).
 - **Frame 2024 TVs**: source list and picture mode detection are fixed via REST fallbacks — no manual workarounds needed.
 
 ---
 
 ## Installation
 
-### HACS (recommended)
+### Marketplace (recommended)
 
-This integration is a **custom repository** — it is not in the HACS default store, so it has to be added once by hand (there is no one-click link for custom repositories):
+Home Assistant **2026.11** folded HACS into the core as the built-in **Marketplace** (Settings → Marketplace). This integration is a **custom repository** — it is not in the default catalogue, so it has to be added once.
 
-1. Go to **HACS → Integrations → ⋮ (top right) → Custom repositories**
-2. Add `https://github.com/TheFab21/ha-samsungtv-smart` as category **Integration**
-3. Search for **SamsungTV Smart**, install it, and restart Home Assistant
+The quickest way is this button: it opens this repository in your own Home Assistant's Marketplace, through [My Home Assistant](https://my.home-assistant.io/).
+
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=TheFab21&repository=ha-samsungtv-smart&category=integration)
+
+Or by hand:
+
+1. Go to **Settings → Marketplace**
+2. Top right: **Add from link** (the ⋮ menu is for *Download source* / *Dismiss new repositories*, not for adding)
+3. Enter `TheFab21/ha-samsungtv-smart` (or the full `https://github.com/TheFab21/ha-samsungtv-smart`) and select **Add**. The first time, you'll approve a GitHub device sign-in — custom repositories need it (the catalogue does not).
+4. Open the **SamsungTV Smart** entry, **Download** it, and restart Home Assistant
+
+> On Home Assistant **before 2026.11**, HACS is still used: **HACS → Integrations → ⋮ (top right) → Custom repositories**, add `https://github.com/TheFab21/ha-samsungtv-smart` as category **Integration**, install, and restart. Existing HACS installs migrate to the Marketplace automatically on first start after updating to 2026.11. With HACS, this button does the adding for you:
+>
+> [![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=TheFab21&repository=ha-samsungtv-smart&category=integration)
 
 
 ### Manual
@@ -180,17 +225,36 @@ This integration is a **custom repository** — it is not in the HACS default st
 
 ### SmartThings Authentication
 
-> ⚠️ **SmartThings API access is now paid.** Samsung's phase-out of free
-> SmartThings **API** access started in **October 2026**: individual,
-> non-commercial use through a third-party tool now requires a **Personal plan
-> (announced at $4.99/month)**, with separate commercial tiers. This applies to
-> **any** third-party client, Home Assistant included — the core SmartThings
-> integration shipped with Home Assistant documents the same change. Samsung's
-> own SmartThings app stays free, and so does building integrations in the
-> Developer Center; it is third-party API access that moved behind the plan.
-> Call quotas had not been published at the time of writing, so check
+> ⚠️ **SmartThings API access becomes paid.** Samsung's paid SmartThings
+> **API** plans launch on **4 November 2026**: a **Developer Plan** for
+> individuals — available in **some countries only** at launch, the list not yet
+> published — and a **Business Plan** for partners. It applies to **any**
+> third-party client, Home Assistant included — the core SmartThings integration
+> shipped with Home Assistant documents the same change. Samsung's own
+> SmartThings app stays free.
+>
+> The timeline Samsung sent to developers:
+>
+> | from | without a plan |
+> |---|---|
+> | **4 November 2026** | You can no longer **create or edit** an API Access App — so no new OAuth2 setup (Step 1 below). Integrations already installed keep working. |
+> | **15 December 2026** | Access "may be limited, paused, or discontinued": **active API keys are deactivated** and calls are paused at Samsung's gateway, for the app owner and for anyone the app is shared with. |
+>
+> These dates apply in every country, including where the Developer Plan is not
+> offered yet. A **Personal Access Token is no way around it**: it expired after
+> 24 hours, and since 9.13.0 the integration no longer accepts one (an entry
+> still on a PAT runs local only and shows a repair, see below). Prices,
+> quotas and availability are Samsung's to change, so check
 > [Samsung's announcement](https://blog.smartthings.com/smartthings-updates/a-new-enhanced-smartthings-api-experience/)
-> for the current terms rather than trusting this paragraph on price.
+> and the SmartThings Developer Center rather than trusting this paragraph.
+>
+> **If you do not take a plan**, switch each TV to local only before or after
+> 15 December: **Reconfigure → Authentication → No SmartThings (local only)**,
+> and set *Power On Method* to Wake-on-LAN or IP Control. Entities, history and
+> automations are kept. If you leave SmartThings configured, the integration
+> notices the refusals, slows its polling and raises a notification — worded for
+> the whole account when every TV is refused at once (see
+> [SmartThings stops working](#smartthings-stops-working-forbidden-in-the-log)).
 >
 > **What this means for this integration.** All of its SmartThings features
 > (picture mode, channel and app info, sound mode, power metering, Hue Sync)
@@ -225,10 +289,42 @@ This integration is a **custom repository** — it is not in the HACS default st
 > which they are local, free and faster — at the cost of re-pairing each one
 > and losing them from the SmartThings app.
 >
-> **Keeping the call volume down if you do subscribe.** SmartThings polling is
-> throttled and **configurable from 5 to 30 seconds** (with a separate, longer
-> content-list interval). At 30 s that is at most ~2 calls/minute while the TV
-> is on, and effectively none while it is off.
+> **Keeping the call volume down if you do subscribe.** Every SmartThings call
+> counts against the plan, and the integration polls on two separate cadences:
+>
+> - **SmartThings interval when on** (0 or 5–600 s, default 30) — one status
+>   call per interval while the TV is on: at 30 s that is 120 calls an hour of
+>   viewing, plus about one refresh command a minute. **0** asks SmartThings
+>   only once at each power-on (source, picture and sound mode lists and values
+>   are read then) and skips the refresh command: a handful of calls a day
+>   instead of thousands. Leaving Art Mode counts as a power-on, and a failed
+>   read is retried after 30 s, then with a pause that doubles up to 10 minutes
+>   until one succeeds. The trade-off: a picture
+>   mode, sound mode or input changed with the remote or another app while the
+>   TV is on shows up at the next power-on; power, volume and input keep coming
+>   from the local channels. The power-on is noticed by the local WebSocket, so
+>   keep a value above 0 if it cannot reach your TV.
+> - **SmartThings interval when off** (0 or 30–3600 s, default 300) — a
+>   keepalive while the TV is off. **A Frame showing art counts as off**, so
+>   this cadence usually runs most of the day. At 300 s it is 288 calls a day
+>   per TV; at 30 s (the fixed value before 9.8.0) it was 2,880 a day, about
+>   86,000 a month per TV, which on its own nearly fills a 100,000-calls-a-month
+>   plan. **0** stops polling while the TV is off: power-on is then detected
+>   by the local WebSocket only, so keep a value above 0 if the WebSocket
+>   cannot reach your TV and SmartThings is what notices it turning on.
+>
+> A rough monthly budget per TV is
+> `30 × ((24 − hours on) × 3,600 / off interval + hours on × (3,600 / on interval + 60))`
+> — with the defaults and 4 hours on a day, about 29,000 calls. With the
+> interval when on at **0** the `hours on` term becomes one call per power-on:
+> on 0 and off 300 is about 7,300 calls a month, both at 0 a few dozen.
+> Separate SmartThings child sensors (the Frame light sensor) and the power
+> sensors follow the same two intervals.
+>
+> **Use ST status info** and **Use ST channel info** decide whether the polled
+> data is *used*, not whether SmartThings is *called*: turning them off does
+> not reduce the call volume. Use the two intervals for that, or **Reconfigure
+> → Authentication → No SmartThings (local only)** for no cloud calls at all.
 
 Three methods are available. Choose **one**.
 
@@ -271,11 +367,18 @@ https://your-ha.example.com/auth/external/callback
 `/auth/external/callback` is the route Home Assistant genuinely serves. Set the
 same URL as your external URL under **Settings → System → Network**. This keeps
 the callback on your own domain, with no third-party hop — it does require your
-instance to be reachable over HTTPS at that address. Failing that, the
-[Personal Access Token](#option-2--personal-access-token-pat) method involves no
-redirect at all.
+instance to be reachable over HTTPS at that address.
 
 **Step 1 — Create a SmartThings OAuth App (one time)**
+
+> ⚠️ **Since 4 November 2026 this step requires a paid SmartThings API plan.**
+> Without one, the CLI stops with *"Creating or modifying a Smart App requires
+> a paid plan"*, and nothing in this integration can get around it (see
+> [SmartThings Authentication](#smartthings-authentication)). If you don't want
+> a plan, skip SmartThings entirely: choose **Local only (no SmartThings)** when
+> you add the TV (or **No SmartThings (local only)** under Reconfigure) and
+> pair IP Control. Everything except power metering and the light sensor works
+> locally.
 
 > ⚠️ The SmartThings Developer Portal web UI no longer supports creating OAuth apps. Use the SmartThings CLI instead.
 
@@ -308,23 +411,22 @@ When adding the integration, select **OAuth2 (Sign in with Samsung)** and follow
 
 ---
 
-#### Option 2 — Personal Access Token (PAT)
-
-> ⚠️ **Not recommended.** SmartThings Personal Access Tokens have a limited lifetime (24 hours). When the token expires, SmartThings features will stop working silently and you will need to manually generate a new token and reconfigure the integration. Consider using **OAuth2** or **SmartThings Integration Link** for a maintenance-free setup.
-
-1. Go to [https://account.smartthings.com/tokens](https://account.smartthings.com/tokens).
-2. Create a new token with at least **Devices** permissions.
-3. Copy the token.
-4. When adding the integration, select **Personal Access Token** and paste it.
-
----
-
-#### Option 3 — SmartThings Integration Link
+#### Option 2 — SmartThings Integration Link
 
 If you already have the native SmartThings integration configured in Home Assistant:
 
-1. When adding the integration, select **Personal Access Token**.
-2. In the dropdown, select your existing SmartThings integration instead of entering a token manually.
+1. When adding the integration, select **Use SmartThings Integration** (offered
+   only when a SmartThings integration is set up).
+2. Pick your SmartThings integration in the dropdown, then enter the TV's IP
+   address and a name.
+
+> 💡 **From Home Assistant 2026.12 this is the easiest way to SmartThings.** The
+> native SmartThings integration now creates your own SmartThings app for you:
+> you give it a Personal Access Token with the **application** scopes, once,
+> and it does what Step 1 of Option 1 does with the CLI, then signs in with
+> OAuth2 and renews the token by itself. Link to it here and this integration
+> borrows that token. It still needs an **active SmartThings API plan** on your
+> Samsung account (see the box at the top of this section).
 
 ---
 
@@ -336,11 +438,16 @@ Click the badge above to open the config flow directly, or follow these steps ma
 
 1. Go to **Settings → Devices & Services → + Add Integration**.
 2. Search for **SamsungTV Smart** and select it.
-3. Choose your authentication method (see above).
+3. Choose how to connect. **Local only (no SmartThings)** is the first choice,
+   and the default unless OAuth2 is set up: it needs no account, and covers
+   power, volume, inputs, apps, picture and sound settings and Art Mode. Pick a
+   SmartThings method (see above) only if you have a SmartThings API plan and
+   want power metering or the ambient light sensor; you can also add it later
+   with **Reconfigure → Authentication**.
 4. Enter your **TV's IP address** (a static IP or DHCP reservation is strongly recommended).
 5. Follow the on-screen steps. Your TV may prompt you to accept the pairing request — accept it.
 
-> **Note**: Custom integrations installed via HACS do not appear under the "Samsung" brand group in the Add Integration search. If you can't find "SamsungTV Smart" in the search results, use the badge above — it opens the config flow directly regardless.
+> **Note**: Custom integrations installed via the Marketplace (or HACS) do not appear under the "Samsung" brand group in the Add Integration search. If you can't find "SamsungTV Smart" in the search results, use the badge above — it opens the config flow directly regardless.
 
 > **Tip**: If your TV is off and you are using Wake-on-LAN, make sure WOL is enabled in your TV's network settings.
 
@@ -352,25 +459,50 @@ After initial setup, click **Configure** on the integration card to access these
 
 | Option | Description |
 |---|---|
-| **Source list** | Define custom input sources (JSON: `{"HDMI 1": "KEY_HDMI1", ...}`); on supported IP Control TVs, local sources can use values such as `IP_HDMI1`. A list left empty is auto-discovered from SmartThings and then holds `ST_` keys only — see [Which channel a source key uses](#which-channel-a-source-key-uses) |
-| **App list** | Define custom app shortcuts (JSON) |
+| **Source list** | Define custom input sources (JSON: `{"HDMI 1": "KEY_HDMI1", ...}`); on supported IP Control TVs, local sources can use values such as `IP_HDMI1`. A list left empty is auto-discovered from SmartThings and then holds `ST_` keys only — see [Which channel a source key uses](#which-channel-a-source-key-uses). Left empty without SmartThings, the HDMI inputs the TV lists are offered under the TV's own names — see [Inputs from the TV's own list](#inputs-from-the-tvs-own-list) |
+| **App list** | Define custom app shortcuts (JSON `{"name": "id"}`). Usually unnecessary — most TVs auto-list their home-screen apps as sources; see [Where the app list comes from](#where-the-app-list-comes-from-and-why-older-tvs-may-show-none) |
+| **Channel list** | Favourite channels (JSON `{"name": "number@source"}`, e.g. `{"Rai 1": "1@TV"}`, or a stream URL). They appear in the source list, and `media_player.play_media` with `media_content_type: channel` accepts either a **number** or one of these **names** (matched ignoring case and spaces, so "RAI1" finds "Rai 1") — which is what voice assistants such as Alexa send. A channel asked for while an app is running switches to the TV tuner first. A channel that cannot be set (unknown name, no tuner source) now fails the action with an error instead of being dropped silently |
+| **Channel name map** | Map TV-reported tuner numbers to display names, e.g. `{"2": "Rai 2"}`. Used for `media_title` and logo lookup only when SmartThings does not provide a useful channel name; does not add selectable favourite channels. |
 | **App load method** | How to load the app list: All, Default, or Disabled |
 | **App launch method** | Standard, Remote, or REST |
 | **Power on method** | How the TV is woken when it is off: **Wake-on-LAN** (default), **SmartThings**, or **IP Control**. This is an explicit choice, not "whatever is available" — pairing IP Control does not make it the wake method. Note that IP Control cannot wake a set that has left the network (port 1516 stops answering when it is off, and the integration then falls back to WOL), so on a Frame that drops off Wi-Fi in standby, **SmartThings** is the reliable option, with WOL next if the magic packet reaches it |
 | **WOL repeat count** | Number of WOL packets sent (1–5) |
-| **Scan interval** | SmartThings polling interval (seconds) |
-| **Use ST channel info** | Fetch live channel info from SmartThings |
-| **Use ST status info** | Fetch power/input status from SmartThings |
+| **SmartThings interval when on** | How often SmartThings is polled while the TV is on (0 or 5–600 s, default 30; values below 5 count as 5). **0** = only once at each power-on, refresh command skipped; changes made with the remote while the TV is on then show up at the next power-on. Each poll is a cloud call counted by your SmartThings API plan — see [Keeping the call volume down](#smartthings-authentication) |
+| **SmartThings interval when off** | Keepalive poll of SmartThings while the TV is off — for Home Assistant that includes a Frame showing art (0 or 30–3600 s, default 300; values below 30 count as 30). **0** = no cloud calls while off; power-on is then detected locally only, so keep it above 0 if the local WebSocket cannot reach the TV. 300 s is 288 calls/day per TV, 30 s is 2,880 |
+| **Use ST channel info** | Use the channel name and number from SmartThings. Decides whether the polled data is used, not whether SmartThings is called — see the two intervals above |
+| **Use ST status info** | Use the power state from SmartThings alongside local detection. Decides whether the polled data is used, not whether SmartThings is called — see the two intervals above |
 | **Show channel number** | Display channel number alongside channel name |
-| **Use mute check** | Detect mute state via SmartThings |
+| **Use mute state for power detection** | For TVs that reopen their network connection for a while after standby, so the media player flips back on although the screen is black (often 2018 and older models, which report no power state). When an off TV seems to come back on, the integration reads its mute state over UPnP (local) and keeps it off while the TV does not answer or reports muted; the first unmuted answer counts as on. If you power the TV on while it is muted, it shows on once it is unmuted |
 | **Logo option** | Show logos for apps/channels (local or remote) |
 | **Sync turn on/off** | Optional entity to mirror TV power state |
 | **External power entity** | Use an external sensor to determine power state |
-| **Toggle Art Mode** | Toggle Art Mode when turning on a Frame TV that is already in Art Mode |
+| **Toggle Art Mode on Power** | Frame TVs only. Makes the media player's **toggle** action switch between TV and Art Mode instead of powering off, like a short press of the Frame remote's power button: Art Mode → TV, TV → Art Mode, standby → on. `turn_on`, `turn_off` and the Power switch are not affected |
+| **Frame Art on a non-Frame TV** | Enable the Art Mode entities on a TV that reports itself as not a Frame but runs the art app (for example the 2026 Micro RGB R95H). Off by default; see [Frame Art on a non-Frame TV](#frame-art-on-a-non-frame-tv) |
 | **Source after leaving Art Mode** | Input or app (a name from the source or app list, or an id such as `HDMI1`) to switch to when Art Mode is turned off **from Home Assistant** — the Art Mode switch or `art_set_artmode`. Empty (default): the TV goes back to its last source, which on a Frame is often *TV*, i.e. Samsung TV Plus starting a channel. Not applied when Art Mode is left with the remote, so it never overrides what someone picks by hand, nor when the TV announces it is going to standby — on a Frame, turning Art Mode off is often turning the TV off, and then there is no source to switch to |
-| **IP Control poll interval** | How often the local IP Control state is read (5–600 s, default 10). This snapshot carries the input source, picture/sound modes and — on the tuner — the channel number, so it decides how fast those follow a change made with the remote. Local LAN calls, no cloud quota: lower is fine on modern panels, raise it if an older TV is slow to answer |
+| **IP Control poll interval** | How often the local IP Control state is read (5–600 s, default 10). This snapshot carries the input source, picture/sound modes and — on the tuner — the channel number, so it decides how fast those follow a change made with the remote. A change made from Home Assistant (source, volume, mute, sound mode) is read back 1 s and 3 s after the command instead, whatever this interval, and so is a change the TV reports on its quick-settings channel (an input switched with the remote, for instance). Without IP Control (or when its input does not map to the source list), the active input is read from the TV's local quick-settings channel instead, at this same interval. Local LAN calls, no cloud quota: lower is fine on modern panels, raise it if an older TV is slow to answer |
 | **Ping port** | Port used to detect TV presence |
 | **WS name** | Name shown on the TV when pairing (default: `[Home Assistant]`) |
+
+### Channel names and logos without SmartThings
+
+Add mappings under **Configure → Show advanced options → Configure Channel Name
+Map**:
+
+```json
+{
+  "7": "La7",
+  "2": "Rai 2"
+}
+```
+
+When live TV is playing, the integration matches the TV-reported
+`media_channel` number. A mapped name supplies `media_title` and the existing
+Jaruba logo lookup when SmartThings does not provide a useful channel name;
+otherwise SmartThings' name remains preferred. Without SmartThings, this
+requires **IP Control to be paired and enabled**, since it supplies the local
+`media_channel`. Unmapped channels and apps use their normal title/logo
+behavior. This map does not add selectable channel favourites; those remain in
+the separate **Channel list**.
 
 > **IP Control moved.** Pairing and the *Enable IP Control* / *Switch Art Mode over IP Control* toggles are no longer in this Options screen — they now live under **Reconfigure → IP Control** (see [Reconfigure](#reconfigure) below).
 
@@ -396,6 +528,38 @@ IP Control must be paired and enabled under **Reconfigure → IP Control**.
 
 Support for `inputSourceControl` is model- and firmware-dependent.
 TVs that do not expose this method may return `-32601 "Method not found"`.
+
+#### Inputs from the TV's own list
+
+With the Source list left empty and SmartThings not configured, the source
+list used to be `TV`, a generic `HDMI` and the apps. The TV's quick-settings
+channel lists its connected inputs with the names the TV shows, and each HDMI
+input in that list is now offered as a source under that name, after `TV` and
+`HDMI`. On a 2023 S90C that listed HDMI2 as "PC" and HDMI4 as "Apple TV":
+
+```
+TV, HDMI, PC, Apple TV (HDMI4), …apps…, Apple TV, …
+```
+
+- **The inputs are offered once the TV's apps are known** (from the connection
+  or from the saved copy), so a name never changes meaning: until then the list
+  is `TV`, `HDMI` and whatever the apps give.
+- **An input and an app with the same title stay apart.** The app keeps its
+  name (selecting `Apple TV` opened the app before, and still does); the input
+  gets its port added, `Apple TV (HDMI4)`, and that is also what the current
+  source reads while the input is on screen. The port is only added on a clash.
+- **Only connected inputs are listed** by the TV, and the list is read again at
+  the IP Control poll interval: an input appears when a device is plugged in
+  and goes when it is unplugged, without a reload.
+- **Switching is local**: the quick-settings channel first, then
+  `inputSourceControl` when IP Control is paired, otherwise the `KEY_HDMI<n>`
+  remote key.
+- **The names are the TV's.** Rename an input on the TV and the source follows.
+  For names that never move, define the Source list yourself: a configured
+  list is used exactly as written and nothing is added to it.
+
+A TV with SmartThings configured keeps its SmartThings discovery, and a Frame
+keeps the default list (its inputs are renamed through CEC while in use).
 
 #### Which channel a source key uses
 
@@ -482,6 +646,69 @@ Use it in the `play_media` call, **not** in the `app_list` option: the value sto
 is also what the integration asks the TV about to know which app is running, and a
 suffix on it would stop that app ever being detected as the current source.
 
+#### Launching an app into specific content (deep link)
+
+Some apps open straight into a piece of content (a TV channel, a film) when
+they are launched with data. Pass that data as `extra.launch_data`: the
+integration sends it unchanged as the `data` of the TV's own
+`ms.application.start` command.
+
+```yaml
+action: media_player.play_media
+target:
+  entity_id: media_player.lounge_tv
+data:
+  media_content_type: app
+  media_content_id: JiVjiXaGco.OrangeTV
+  extra:
+    launch_data:
+      id: "11077"
+```
+
+- Which keys an app reads, and the values it expects, are the app's own: the
+  integration knows none of them. The example opens a channel in the Spanish
+  Orange TV app (#518); other apps take other data, or none.
+- The TV must be on, and the launch uses the WebSocket control channel: an app
+  name ending in `@run_app_rest` or `@run_app_remote` is refused with
+  `launch_data`, since those launches cannot carry it.
+- Whether an app that is **already open** acts on a new deep link is also up to
+  the app. Some only read their launch data at startup; close the app first
+  (a long press of `KEY_RETURN` closes it on many sets) if it ignores it.
+
+#### Where the app list comes from (and why older TVs may show none)
+
+The apps in `source_list` (and the `select.<tv>_source` dropdown) are filled from the
+first of these that returns anything:
+
+1. **The quick-settings channel (MobileBFF), on newer TVs (≈2024+).** It lists the
+   home-screen tiles with the Tizen id the TV itself uses, so the apps appear as sources
+   and launch by that id — no manual setup, always current, nothing to maintain. Since
+   9.0.5 the last list is cached on disk, so the apps are present immediately after a
+   Home Assistant restart even while the TV is in Art Mode or off (the channel itself is
+   open only in normal viewing). This is why these TVs auto-populate their apps.
+2. **The legacy WebSocket installed-app list** (`ed.installedApp.get`), the classic path
+   on older sets. Some models answer it, some don't.
+3. **A manual list** under **Advanced Options → Configure Applications** (`name: id`).
+
+**Older sets (e.g. a 2020) may expose neither auto list** — they have no MobileBFF app,
+and their firmware often doesn't answer the legacy query. Then the dropdown shows only
+inputs, and the **manual Application list is the intended fallback** (it is not a sign of
+a broken remote: if app launching works, the WebSocket is authorised — the TV just does
+not serve an app list). When you do enter apps by hand:
+
+- prefer the **Tizen application id** (e.g. `LBUAQX1exg.Hulu`) over a numeric Samsung
+  content id, which drifts between firmwares and silently stops launching when it no
+  longer matches (both WebSocket launch methods are fire-and-forget);
+- append `@run_app_rest` to an app on a set that accepts the WebSocket launch and ignores
+  it (`Hulu: 'LBUAQX1exg.Hulu@run_app_rest'`), or set **App launch method → REST** for the
+  whole TV;
+- find an app's current id from its REST status, or the TV's `ms.application.get`.
+
+A TV that serves an auto list needs **no** manual entries — selecting the app from the
+dropdown launches it by the TV's own id. Keep a manual entry only for an app that is not
+on the TV's Home/First Screen (so it is not a MobileBFF tile) on a set that also does not
+answer the legacy query.
+
 #### Connection layers (the architecture — they coexist)
 
 The integration does **not** pick a single connection mechanism. Three layers run together,
@@ -490,7 +717,7 @@ each with its own job:
 | Layer | Transport | Role |
 |---|---|---|
 | **WebSocket** | Local, ports 8001/8002 | Primary control: power, keys, volume, sources, app launching, and Frame Art Mode. |
-| **SmartThings** | Cloud (OAuth2 / PAT) | Status polling (power, input, channel, picture/sound mode) and optional power-on. Read-mostly — not a local command channel. |
+| **SmartThings** | Cloud (OAuth2 / SmartThings integration link) | Status polling (power, input, channel, picture/sound mode) and optional power-on. Read-mostly — not a local command channel. |
 | **IP Control** | Local JSON-RPC, port 1516 | Optional. Reliable power on/off without SmartThings, local source selection on supported TVs, plus optional Art Mode control. Paired and toggled under [Reconfigure](#reconfigure). |
 
 > The three layers are complementary, not alternatives. *App launch method* sits **on top of**
@@ -506,7 +733,7 @@ To change connection or credentials after setup, open **Settings → Devices & S
 | Section | What it changes |
 |---|---|
 | **Connection** | TV IP address and WebSocket port (8001, or 8002 for SSL-only TVs). Use **8001** unless your TV only answers on **8002**. The integration also falls back between the two ports automatically at runtime if a firmware update filters the configured one. |
-| **Authentication** | The auth method (OAuth2 / Personal Access Token / SmartThings link). For OAuth2, selecting it starts the login flow immediately. |
+| **Authentication** | The auth method (OAuth2 / SmartThings link / No SmartThings). For OAuth2, selecting it starts the login flow immediately. An entry still on a Personal Access Token defaults to No SmartThings. |
 | **SmartThings device** | Which SmartThings device this TV points at. Re-select it after the TV gets a **new device id** — see below. |
 | **IP Control** | Pair the local JSON-RPC channel (port 1516 on 2020+ models, 1515 on 2019 and earlier — both are tried) and, once paired, toggle **Enable IP Control** (reliable power on/off without SmartThings) and **Switch Art Mode over IP Control** (art-mode *writes* over JSON-RPC, ⚠️ off by default — see the warning below; Art Mode *detection* reads the TV over IP Control either way). To pair, check *Pair now* with the TV **ON and in normal viewing (not Art Mode)** and accept the on-screen prompt. |
 
@@ -537,16 +764,18 @@ The **Requires** column below says what each one needs.
 | Entity | Type | Requires | Description |
 |---|---|---|---|
 | `media_player.<tv_name>` | Media Player | — | Main TV control entity |
-| `remote.<tv_name>` | Remote | — | Send remote key sequences |
-| `switch.<tv_name>_power` | Switch | — | Power the TV on/off (uses SmartThings when configured, WebSocket/WOL otherwise) |
+| `remote.<tv_name>` | Remote | — | Send remote key sequences. Its on/off state follows the media player |
+| `switch.<tv_name>_power` | Switch | — | Power the TV on/off: IP Control when paired, then SmartThings, then WebSocket/WOL. On a 2024+ Frame with neither IP Control nor SmartThings, *off* can only toggle Art Mode — see [Power off only switches Art Mode](#power-off-only-switches-art-mode-frame-2024) |
 | `select.<tv_name>_picture_mode` | Select | SmartThings **or** IP Control | Change picture mode (Standard, Movie, etc.). The list and the current mode come first from the TV itself, over its local quick-settings channel: the modes the current input offers, updated within a second of an input switch or a change made with the remote, with no cloud request (a Frame 2024 lists FILMMAKER MODE on the TV input and not on HDMI). When that channel does not answer: with SmartThings the options are the TV's per-input list from the cloud, as named in its menu; without it, IP Control offers Dynamic, Standard, Movie, FILMMAKER MODE and Eco (plus any other mode the TV reports), translated by Home Assistant and stable across TV menu languages — measured on a Frame 2024 and a 2026 S95H. With AI Mode on, a TV offers AI Optimised and AI Customisation instead — see [Picture mode with AI Mode on](#picture-mode-with-ai-mode-on). Available in normal viewing, not in Art Mode |
 | `select.<tv_name>_source` | Select | Media player | The media player's source list (inputs, apps, channels) and current source as a select; selecting calls `media_player.select_source`. Added because the Home Assistant mobile app's media player dialog showed only the current source of the list. Mirrors the published state, no request of its own; unavailable while the TV is off, keeping its options |
 | `select.<tv_name>_sound_mode`, `_ai_mode`, `_sleep_timer`, `_energy_saving_solution`, `_game_mode`, `_picture_clarity`, `_contrast_enhancer`, `_color_tone`, `_color_space`, `_digital_audio_format` | Select | Local (quick-settings channel) | The TV's own quick settings, read and set locally with no SmartThings call. Options and labels are the TV's, in its menu language, and follow the input (with a receiver on, sound mode offers Standard only). A change made with the remote shows within a second; a selection counts as done only once the TV reports it. Each entity appears the first time the TV reports that setting, so a TV without it gets none. Unavailable while the TV is off or in Art Mode, or when the TV greys the setting out. `color_tone` is not added when IP Control is paired (its own select covers it). Measured on a Frame 2024 |
-| `select.<tv_name>_speaker_select` | Select | SmartThings **or** IP Control | Audio output — TV speaker, external, or Q-Symphony when a compatible soundbar is paired |
+| `select.<tv_name>_speaker_select` | Select | SmartThings **or** IP Control | Audio output — TV speaker, external, or Q-Symphony when a compatible soundbar is paired. With IP Control, when the TV lists several external devices it only reports "External", so the device in use is the name the TV gives on its quick-settings channel (the local connection, no SmartThings needed), read again on the select's refresh interval |
 | `select.<tv_name>_color_tone` | Select | **IP Control** | Colour tone / white balance preset |
-| `number.<tv_name>_backlight` | Number | **IP Control** | Panel backlight level |
+| `number.<tv_name>_backlight` | Number | **IP Control** | Panel backlight level. The TV keeps one per picture mode (and per SDR/HDR), so it is read again about 6 s after a picture mode change: after a mode set from Home Assistant, or, for a change made with the remote, once the picture mode sensor has noticed it (10 s by default) |
 | `number.<tv_name>_contrast` / `_brightness` / `_sharpness` / … | Number | **IP Control** | Expert picture calibration sliders (normal viewing only) |
 | `button.<tv_name>_reboot` | Button | **IP Control** | Reboot the TV |
+| `select.<tv_name>_sound_mode_ip_control` | Select | **IP Control** | Sound mode, for setups without SmartThings where the quick-settings sound mode is not offered (it is on 2024+ sets, hence the "(IP Control)" suffix). Offers Standard and Amplify; any other mode the TV reports (Movie, Music, Adaptive Sound on models that have them) is learned and offered from then on. Its current value is also in the sound mode sensor. **Disabled by default.** Normal viewing only |
+| `switch.<tv_name>_auto_hdr_remastering` / `_brightness_optimization` / `_motion_lighting` / `_auto_power_saving` / `_energy_saving_solution`, `select.<tv_name>_auto_motion_plus` / `_apply_picture_settings` / `_peak_brightness` / `_contrast_enhancer` / `_hdr_tone_mapping`, `number.<tv_name>_gamma_bt_1886` | Switch / Select / Number | **IP Control** | Expert picture and eco settings, each accepted live on a 2025 Frame (QN55LS03FAFXZA), a 2026 S95H (TQ65S95HFTXXC) or a 2026 S99H (QE65S99HATXXU). HDR tone mapping (Active / Static) is measured with HDR content playing only. Energy saving solution is the quick-settings tile that caps the backlight and makes backlight writes fail with `-32002` while it is on — switch it off from here if your backlight automation stops applying. Two of them are also reachable as quick settings on 2024+ sets, so the IP Control ones are shown as "Contrast enhancer (IP Control)" and "Energy saving solution (IP Control)" to keep the two apart. **Disabled by default** — enable the ones you want. Normal viewing only (unavailable in Art Mode or while off). Picture size, gamma mode, white balance and the IP Control app list are left out on purpose: the TV refused their writes, offered one usable value, has no known safe ranges, or lists apps without ids it can launch |
 | `switch.<tv_name>_art_mode` | Switch | Frame TV | Toggle Art Mode on/off |
 | `sensor.<tv_name>_frame_art` | Sensor | Frame TV | Currently displayed artwork info |
 | `sensor.<tv_name>_personal` / `_store` / `_other` | Sensor | Frame TV | Thumbnail folder size (MB) per subdirectory, with a `file_list` attribute for gallery cards (auto-created in v7) |
@@ -556,6 +785,10 @@ The **Requires** column below says what each one needs.
 | `button.<tv_name>_art_mode_brightness_reset` | Button | Frame TV | Reset the Art Mode brightness to the TV default (same as the Art Mode menu entry) |
 | `sensor.<tv_name>_art_orientation` | Sensor | Frame TV | Panel orientation reported by the art app: `landscape` / `portrait` (diagnostic) |
 | `sensor.<tv_name>_art_metadata` | Sensor | Frame TV + [Artwork Identification](#artwork-identification) | Title, artist and description of the current artwork |
+| `sensor.<tv_name>_power` / `_energy` / `_energy_difference` / `_power_energy` / `_energy_saved` | Sensor | SmartThings (TV reports `powerConsumptionReport`) | Power (W) and energy (kWh), usable in the Energy dashboard. When the TV reports 0 W, *Power* shows the average draw over the last report window (attribute `source` says so); *Energy difference* is the energy of one report window (`total`, `last_reset` = window start, attributes `report_start` / `report_end`). Not polled while the TV is off |
+| `sensor.<light_sensor>_illuminance` / `_brightness_intensity` | Sensor | SmartThings (Frame with a light sensor) | Ambient light in lux and the TV's brightness level, on the light sensor's own SmartThings child device; stay live while the TV is off |
+| `sensor.<tv_name>_ambient_light` | Sensor | Local (TV reports it) | Ambient-light level read locally over the quick-settings channel — no SmartThings. A device-specific index (0 in the dark, higher in a lit room), **not lux**, so it has no unit. Updates on its own without polling. Only while the TV is in normal viewing (not off, not Art Mode). Opt-in: disabled by default, diagnostic |
+| `sensor.<tv_name>_input_source` / `_picture_mode` / `_sound_mode` / `_picture_size` / `_mute` / `_volume` | Sensor | **IP Control** | Read-only TV state from one shared IP Control poll; unavailable while the TV is off |
 
 Where:
 
@@ -570,8 +803,11 @@ Where:
   > especially, do not run it at all, so having *IP Remote* on proves nothing.
   > Pairing tries both known ports: **1516** (2020 and later) and **1515**
   > (2019 and earlier — Samsung moved the port once). If it fails **instantly**
-  > with "could not reach the TV", nothing is listening on either and no change
-  > of TV settings will help. To confirm from a shell:
+  > with "could not reach the TV", nothing is listening on either. Check
+  > *IP Remote* first: on a 2026 Frame (GQ55LS03HAUXZG) port 1516 stayed closed
+  > until it was on, and the option is only available once *Power On with Mobile* is
+  > on in the same Expert Settings menu. With *IP Remote* on and the port still
+  > closed, no change of TV settings will help. To confirm from a shell:
   >
   > ```bash
   > nc -vz <tv-ip> 1516 ; nc -vz <tv-ip> 1515
@@ -600,13 +836,15 @@ In addition to standard media player attributes, the following are available:
 - `picture_mode`, `picture_mode_list`
 - `sound_mode`, `sound_mode_list`
 - `channel`, `channel_name`, `channel_number`
-- `app_id`, `source`, `source_list`
+- `app_name`, `app_id`, `source`, `source_list`
+- `input_source` — the physical input (`HDMI1`, `TV`…) when local status is
+  available, next to the visible app in `app_name` / `app_id`
 - `ip_address`, `config_entry_id`
 - `screen_resolution` — the panel's native resolution (e.g. `3840x2160`), used
   to fit uploaded images to the screen
 - `art_mode_status` — `on` or `off` on Frame TVs; **absent** when the TV is in
   standby. See [Detecting Art Mode vs. watching TV](#detecting-art-mode-vs-watching-tv)
-- `frame_art_last_result` — outcome of the last Frame Art service call
+- `frame_art_last_result` — outcome of the last Frame Art service call (live only: not written to the recorder, an artwork list is far larger than its 16 KiB attribute limit)
 
 ### Reusing local Art Mode status
 
@@ -615,10 +853,36 @@ its picture mode instead of requesting power and Art Mode separately. It keeps
 the existing direct reads and timing when that response cannot be used.
 Mode-change events still request an immediate update.
 
+### Additional app detection
+
+Use **Additional apps to detect** in Advanced Options for apps missing from the
+TV's app list. Enter each app's name and native Tizen app ID, for example:
+
+```yaml
+Video player: com.example.player
+Browser: com.example.browser
+```
+
+An empty list adds no extra requests. Configured apps count as current only when
+the TV reports them as visible. A recent reading from the normal tracker avoids
+an extra REST check; missing or stale readings keep the fallback. Checks share
+a two-second limit, move past apps that do not answer, and clear the old app name
+when no visible app is found.
+
+Additional app checks have their own **Additional app refresh interval**,
+defaulting to 30 seconds. Each app still needing REST status has at most 120
+scheduled requests per hour at that interval (720 per hour at five seconds),
+and the result is cached between refreshes. A source command or Art Mode
+transition allows an earlier refresh.
+
+The existing `source` behaviour is unchanged. `input_source` separately reports
+the physical input ID, such as `HDMI1` or `TV`, when local status is available;
+`app_name` and `app_id` identify the visible native app.
+
 ### Detecting Art Mode vs. watching TV
 
-A Frame is a **tri-state** device — standby, Art Mode, or actually being
-watched — while a `media_player` only has `on` and `off`:
+A Frame has three modes — standby, Art Mode, and normal viewing. By default,
+the media player reports them as follows:
 
 | the panel is | `media_player` state | `art_mode_status` |
 |---|---|---|
@@ -626,9 +890,11 @@ watched — while a `media_player` only has `on` and `off`:
 | showing artwork | `on` | `on` |
 | being watched | `on` | `off` |
 
-Art Mode reports `on` because the panel *is* powered: it answers commands,
-accepts uploads, and `turn_on` would do nothing. The third state lives in the
-attribute. To automate on "someone is actually watching":
+By default, Art Mode reports `on` because the panel *is* powered: it answers commands,
+accepts uploads, and `turn_on` would do nothing. The distinction lives in the
+attribute. The optional **Report media player off in Art Mode** setting below
+can instead report artwork as `off`. Without that option, automate on
+"someone is actually watching" as follows:
 
 ```yaml
 template:
@@ -646,12 +912,46 @@ SmartThings cloud rather than local IP Control), so without it a TV waking
 straight into Art Mode briefly looks like someone switched it on. Debouncing
 the rise only keeps "turned off" instantaneous.
 
+### Optional off state during Art Mode
+
+Enable **Report media player off in Art Mode** to show the media player as `off`
+while artwork is displayed. `art_mode_status` remains `on`, and the Power switch
+still shows that the TV is physically on. Turning the media player on returns
+to normal viewing.
+
+The option is disabled by default. Status updates and controls continue while
+artwork is showing.
+
+### Frame Art on a non-Frame TV
+
+The art entities and services are created when the TV's device information
+says `FrameTVSupport: "true"`. Some sets say `"false"` and run the art app
+anyway: a 2026 Micro RGB (MRN75R95HAFXZA) answers `api_version 6.0.0.0` on the
+art-app channel and takes Art Mode on/off, Art Store slideshows and mattes like
+a Frame.
+
+For such a TV enable **Frame Art on a non-Frame TV** in the advanced options.
+The integration then asks the art-app channel for its version and enables the
+art features only when it answers; on a TV without the app no art entities are
+created. Have the TV on the first time, so the channel can answer.
+
+Expect only what the set has. The R95H has no motion or brightness sensor and
+its art app says so (`support_motion_sensor` / `support_brightness_sensor`
+FALSE), so the Motion Sensitivity, Motion Timer and Brightness Sensor selects
+are not created for it, as on a Frame without the sensor. Art Mode on/off, the
+Frame Art sensor, Art Store slideshows and mattes are what has been tested on
+it; the other art entities and the cards are offered as on a Frame.
+
+Turning the option off again stops creating the art entities at the reload it
+triggers; their entity-registry entries stay behind as unavailable until you
+delete them. A Frame's own confirmation is never touched. Off by default.
+
 ### Frame Art Sensor Attributes
 
 - `art_mode` — current Art Mode state
 - `content_id` — artwork content ID
 - `content_type` — artwork category
-- `thumbnail_url` — local URL to the thumbnail (if downloaded)
+- `thumbnail_url` — URL of the thumbnail (if downloaded), served privately by the integration
 - `art_rotation` — `landscape` / `portrait`
 - `art_picture_mode` — Art Mode picture type (raw value from the TV, see `art_set_picture_mode`)
 - `art_device_info` — the art app's capability flags (`support_motion_sensor`, `support_brightness_sensor`, `support_color_tone`, `resolution_type`, `tv_flash_size`…)
@@ -822,28 +1122,29 @@ These services require a Samsung **Frame TV** with Art Mode. They are called on 
 
 | Service | Description |
 |---|---|
-| `samsungtv_smart.art_get_artmode` | Get current Art Mode status |
-| `samsungtv_smart.art_set_artmode` | Enable or disable Art Mode |
+| `samsungtv_smart.art_get_artmode` | Get current Art Mode status. `status: null` with an `error` when the TV did not answer |
+| `samsungtv_smart.art_set_artmode` | Enable or disable Art Mode. `success: true` only once the TV confirms the change; otherwise `success: false` with an `error` saying whether the request reached the TV |
 | `samsungtv_smart.art_available` | List all available artworks (optionally filtered by category) |
 | `samsungtv_smart.art_get_current` | Get info about the currently displayed artwork |
 | `samsungtv_smart.art_select_image` | Display a specific artwork by content ID. Powers the TV on into Art Mode first, unless `wake: false` (then only acts while Art Mode is already on) |
 | `samsungtv_smart.art_upload` | Upload a local image to the TV — see [What happens to your image](#what-happens-to-your-image) |
 | `samsungtv_smart.art_upload_batch` | Upload every image in a folder — idempotent re-runs (skips unchanged files) + throttle for large batches + optional perceptual duplicate check |
+| `samsungtv_smart.art_folder_sync` | Run a [folder sync](#folder-sync) pass now and return what was uploaded, deleted or failed (folder sync must be enabled in the options) |
 | `samsungtv_smart.art_identify` | Identify the current artwork (reverse image search + LLM) and return its metadata. Requires the Art Identification option to be configured |
 | `samsungtv_smart.art_delete` | Delete a user-uploaded artwork (MY-* IDs only) |
 | `samsungtv_smart.art_get_thumbnail` | Download a single artwork thumbnail |
 | `samsungtv_smart.art_get_thumbnails_batch` | Batch-download thumbnails for multiple artworks |
-| `samsungtv_smart.art_set_brightness` | Set Art Mode brightness (0–100, mapped to TV scale 1–10) |
+| `samsungtv_smart.art_set_brightness` | Set Art Mode brightness (0–100, mapped to TV scale 1–10). Powers the TV on into Art Mode first, unless `wake: false` |
 | `samsungtv_smart.art_get_brightness` | Get current Art Mode brightness |
-| `samsungtv_smart.art_change_matte` | Change the matte/frame style of an artwork |
+| `samsungtv_smart.art_change_matte` | Change the matte/frame style of an artwork. Powers the TV on into Art Mode first, unless `wake: false` |
 | `samsungtv_smart.art_set_photo_filter` | Apply a photo filter to an artwork |
 | `samsungtv_smart.art_get_photo_filter_list` | List available photo filters |
 | `samsungtv_smart.art_get_matte_list` | List available matte styles |
 | `samsungtv_smart.art_set_favourite` | Add/remove artwork from favourites |
 | `samsungtv_smart.art_get_device_info` | Return the art app's capability flags, the panel orientation and the Art Mode picture type |
 | `samsungtv_smart.art_set_picture_mode` | Set the Art Mode picture type (raw TV value; read the current one first with `art_get_device_info`) |
-| `samsungtv_smart.art_set_slideshow` | Configure slideshow (duration, shuffle, category). Alias of `art_set_auto_rotation` — auto-routed to whichever API the TV speaks |
-| `samsungtv_smart.art_set_auto_rotation` | Configure auto-rotation (duration, shuffle, category). Alias of `art_set_slideshow` — works on older Frames that don't support the slideshow API |
+| `samsungtv_smart.art_set_slideshow` | Configure slideshow (duration or `off`, shuffle, category — a My Collection category or an Art Store collection's full id). Reports an error when the TV doesn't acknowledge, and returns the status read back afterwards. Alias of `art_set_auto_rotation` — auto-routed to whichever API the TV speaks. Powers the TV on into Art Mode first, unless `wake: false` |
+| `samsungtv_smart.art_set_auto_rotation` | Configure auto-rotation (duration, shuffle, category). Alias of `art_set_slideshow` — works on older Frames that don't support the slideshow API. Powers the TV on into Art Mode first, unless `wake: false` |
 | `samsungtv_smart.art_restart_app` | Stop and relaunch the TV's built-in Art Mode app. Last resort for a Frame whose art app has stopped answering — see below |
 
 #### Service Examples
@@ -908,14 +1209,34 @@ data:
   category_id: 2
 ```
 
+**Play an Art Store collection** (what the TV's own *Display All* does). Use the
+collection's full id — the Frame Art sensor's `current_category_id` while one of
+its works is shown:
+
+```yaml
+action: samsungtv_smart.art_set_slideshow
+target:
+  entity_id: media_player.samsung_frame
+data:
+  duration: 1h
+  category_id: STORE22_C0003_SC_477
+```
+
 > **Note on Frame generations.** The slideshow feature uses different underlying
 > APIs depending on firmware: newer Frames (2024+) use `slideshow_status`, while
 > older Frames (≈2020–2021) only support `auto_rotation_status`. The integration
 > detects which one your TV speaks on first use and routes automatically, so
 > `art_set_slideshow` and `art_set_auto_rotation` are interchangeable aliases —
 > use either. `duration` accepts the presets (`3min`, `15min`, `1h`, `12h`, `1d`,
-> `7d`) or any integer number of minutes (e.g. `30`, `180`); some models reject
-> values outside their supported set.
+> `7d`) or any integer number of minutes (e.g. `30`, `180`), and `off` stops
+> the slideshow; some models reject values outside their supported set. A 2023 Frame
+> (QE32LS03C) accepts only the presets: any other duration is refused and it keeps its
+> previous interval, which the service response then reports as an `error`. For an
+> interval the TV refuses (5 min, 30 min…), let Home Assistant drive the slideshow
+> instead: see [Slideshow with a selectable source](Frame_Art_Automations.md#slideshow-with-a-selectable-source). A plain
+> number such as `12` becomes the My Collection category `MY-C0012`. On some
+> models the read-back can say `off` while a slideshow is in fact rotating, so
+> treat it as a hint.
 
 ---
 
@@ -963,30 +1284,132 @@ card alike — is therefore normalised first:
   appeared rotated on the TV no longer do.
 - **HEIC/HEIF accepted.** Photos straight from an iPhone work without
   converting them first.
+- **Colours converted to sRGB** from the photo's embedded profile. Phone
+  photos are often Display P3, and the Frame shows every image as sRGB: sent
+  as they were, they looked washed out next to the same photo sent by the
+  SmartThings app.
 
 Uploading does **not** change what is on screen: it never switches the TV into
 Art Mode, and never pulls it away from the input you are watching. The artwork
 is added to the Frame's library, exactly as the SmartThings app does it.
 
+### Folder sync
+
+Keeps a folder of images mirrored to the Frame's **My Photos**, with no
+automation: put photos in a folder (a NAS share, a media folder) and the Frame
+shows them. Opt-in, under **Options → Folder sync** (advanced options), per TV.
+
+While the TV is in Art Mode, the folder is checked every *N* minutes (default
+5):
+
+- new and changed images are uploaded, through the same path as every other
+  upload (see [What happens to your image](#what-happens-to-your-image)) and
+  with the matte you choose;
+- art whose file has left the folder is deleted from the TV;
+- art someone deleted on the TV is uploaded again.
+
+Each image is sent with **the date the photo was taken** (EXIF), or the file's
+modification time when it has none, so the Frame shows and sorts it by that
+rather than by the day it was synced. Art synced before 9.14.0 keeps the sync
+date: run the service with `redate_existing: true` to re-send it with its photo
+date. That gives each re-sent image a new content id, so selections,
+favourites and automations that refer to the old id lose it.
+
+What was uploaded is remembered in Home Assistant's own storage, not in the
+folder, so a **read-only folder** works (an NFS/SMB share mounted read-only,
+for example). The folder is polled rather than watched, because file-change
+notifications don't cross NFS/SMB. Uploads are spaced 3 s apart, and two passes
+never overlap.
+
+| Option | What it does |
+|---|---|
+| **Folder** | Absolute path, e.g. `/media/Frame` or `/share/Frame`. Must exist when you save. |
+| **Matte** | Matte for uploaded images (`none` = no matte). |
+| **Portrait images** | `none` (default): sent as they are, and without a matte the Frame zooms them to the screen width, cutting off top and bottom. `blur`: sent whole, centred on a full-screen image with a blurred, darkened copy of the photo at the sides. `black`: the same with black bars. Applies to photos whose orientation differs from the Frame's (portrait photos on a landscape-hung Frame, landscape photos on a portrait-hung one) and to square photos. Meant for matte `none`: with a matte the fill is skipped, since the photo would only show smaller inside it. Changing it re-uploads only the images it changes. |
+| **What to delete** | `synced` (default): only art this feature uploaded is ever deleted. `all`: **every My Photos image that is not in the folder is deleted**, including photos you sent from your phone or the SmartThings app, so the TV shows exactly the folder. |
+| **Slideshow** | `keep` (default) leaves the TV's slideshow alone. An interval (3 min … 7 days) keeps the TV's own My Photos slideshow on, re-applying it if it was turned off or changed, and brings the TV back to a synced photo if it fell back to a built-in artwork (which it does when the image on screen is deleted). |
+| **Shuffle** | Slideshow in random order. |
+| **Check every** | Minutes between passes (1–1440, default 5). |
+
+> ⚠️ **`all` cannot be undone.** Photos that exist only on the TV (sent from
+> the phone) are deleted for good. Keep the default `synced` unless the folder
+> really is the only source of your My Photos.
+
+**When the folder is unavailable, nothing is deleted.** A pass stops without
+touching the TV if the folder is missing or unreadable, **or empty**: a share
+that is down usually leaves its mount point behind, empty, and that must not
+read as "every photo was removed". It also stops if the TV doesn't return its
+artwork list. The next pass after the share is back carries on as if nothing
+happened. To empty the TV, turn folder sync off and delete by hand.
+
+`samsungtv_smart.art_folder_sync` (on the Frame's `media_player`) runs a pass
+right away. Like the upload services, it powers the TV on if it is in standby,
+but never switches it into Art Mode or away from what you are watching. With a
+response variable it
+returns `folder`, `files` (images found), `uploaded` and `deleted` (content
+ids), `failed` (file names) and, when the slideshow option is set,
+`slideshow` (`set`, `unchanged`, `art_mode_off` or `error`). A pass that
+stopped returns an `error` saying why.
+
 ### Thumbnail Downloads
 
 Thumbnails are automatically organized and saved to a **per-TV** directory keyed
-by the config-entry ID (new in v7 — see the v7 changelog for migration notes):
+by the config-entry ID:
 
 ```
-config/www/frame_art/{entry_id}/
+config/.storage/samsungtv_smart/frame_art/{entry_id}/
 ├── current.jpg  ← currently displayed artwork
-├── personal/    ← user-uploaded photos (MY-F*)
+├── personal/    ← user-uploaded photos (MY_F*)
 ├── store/       ← Samsung Art Store (SAM-*)
 └── other/       ← everything else
 ```
 
-Find your `{entry_id}` on the `sensor.<tv_name>_frame_art` entity (Developer
-Tools → States) — it's exposed as the `entry_id` attribute, and the ready-to-use
-URL base is in `thumbnail_folder`.
+**They are private.** Up to 9.5.20 they were written under `config/www/frame_art/`,
+which Home Assistant serves at `/local/` **without asking anyone to log in**: anyone
+who could reach your Home Assistant and knew the path could download your own
+photos (Spook 5.12 flags this as *"Files anyone can download"*). Since 9.6.0 they
+live outside `www`, and existing files are moved there automatically on the first
+start; the old `www/frame_art` folder is removed once empty.
 
-These are accessible via Home Assistant's `/local/` URL path, making them
-directly usable in Lovelace dashboards and galleries.
+Dashboards reach them through the integration's own endpoint,
+`/api/samsungtv_smart/art/{entry_id}/<file>?token=…`. The token is random, one
+per TV, and made anew at each Home Assistant restart, the same way the camera
+and media player image proxies work: a plain `<img>` loads the picture, and a
+URL that leaks stops working at the next restart. Use the URLs the integration
+gives you rather than building them:
+
+- `current_thumbnail_url` on `sensor.<tv_name>_frame_art` — the artwork on screen;
+- `file_urls` on the Frame Art folder sensors (`…_personal`, `…_store`, `…_other`)
+  — one URL per file, in the order of `file_list`. The bundled
+  `folder-gallery-card` uses it automatically with `folder_sensor:`;
+- `thumbnail_url` in the result of `art_get_thumbnail`.
+
+A hard-coded `/local/frame_art/...` URL in a dashboard stops working: switch it
+to one of the above.
+
+**A camera of the artwork on screen.** Each Frame TV gets a
+`camera.<tv_name>_current_artwork` entity, which serves `current.jpg` through
+Home Assistant's camera proxy: use it in picture cards, notifications or
+HomeKit. It replaces the cameras people set up by hand on the old file, which
+no longer find it:
+
+- a **Local File** camera on `/config/www/frame_art/<entry_id>/current.jpg`:
+  use the new camera, or change its file path to
+  `/config/.storage/samsungtv_smart/frame_art/<entry_id>/current.jpg`;
+- a **Generic Camera** on `/local/frame_art/<entry_id>/current.jpg`: use the new
+  camera (the new URL carries a token that changes at each restart, so it
+  cannot be typed into a Generic Camera).
+
+Home Assistant raises a repair (Settings → Repairs) naming any such camera, and
+clears it once none is left.
+
+**A Folder Watcher on the old folder** (`/config/www/frame_art/...`) watches a
+folder that is gone, and its folder cannot be changed after it is created.
+Since 9.6.2 a repair names it too. If it only refreshed a gallery, delete it: the
+integration's folder sensors follow the new folder on their own. If an
+automation needs it, delete it and add it again under
+`/config/.storage/samsungtv_smart/frame_art/`, after adding that path to
+`allowlist_external_dirs`.
 
 **Smart caching**: thumbnails are only downloaded once. Subsequent calls to
 `art_get_thumbnail` or `art_get_thumbnails_batch` skip files that already exist,
@@ -1097,22 +1520,91 @@ automation:
           entity_id: switch.samsung_frame_art_mode
 ```
 
+### Picture mode follows SDR / HDR
+
+Many TVs keep one picture mode for SDR and HDR. To use, say, *Standard* for SDR and
+*FILMMAKER MODE* for HDR, watch the **Picture mode** diagnostic sensor
+(`sensor.<tv_name>_picture_mode`, IP Control). It shows the raw mode the TV reports, and
+the TV adds `HDR` while HDR content plays: `StandardHDR`, `FilmmakerModeHDR`. The media
+player's `picture_mode` attribute shows the display name, without that suffix.
+
+Two quirks were measured on a 2020 Q95T (#451), and older sets may share them:
+
+- **A transitional value after a mode change.** The TV first reports the SDR variant,
+  then the correct one 3–5 s later. Wait about 10 s, with `mode: restart`, before acting
+  on a reading.
+- **HDR → SDR is not reported on its own.** When the content goes back to SDR, the
+  sensor keeps the `…HDR` value until a picture-mode command arrives. Sending the mode
+  that is already set is enough, with no visible change. The automation below does that
+  when the source player pauses, goes back to its menus or changes title.
+
+On TVs that report HDR → SDR by themselves, the `check` triggers are simply never
+needed. This automation was contributed by [@medapayne](https://github.com/medapayne)
+for an Apple TV with *Match Dynamic Range*:
+
+```yaml
+alias: Picture mode follows SDR / HDR
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: sensor.<tv_name>_picture_mode
+    not_to: [unavailable, unknown]
+    id: mode
+  - trigger: state
+    entity_id: media_player.apple_tv
+    to: [paused, idle, standby, "on"]
+    for: { seconds: 3 }
+    id: check
+  - trigger: state
+    entity_id: media_player.apple_tv
+    attribute: media_title
+    id: check
+conditions:
+  - condition: state
+    entity_id: media_player.<tv_name>
+    state: "on"
+actions:
+  - delay: { seconds: 10 }  # let the transitional value settle
+  - variables:
+      mode: "{{ states('sensor.<tv_name>_picture_mode') }}"
+  - choose:
+      - conditions: "{{ mode.endswith('HDR') and not mode.startswith('FilmmakerMode') }}"
+        sequence:
+          - action: samsungtv_smart.select_picture_mode
+            data: { entity_id: media_player.<tv_name>, picture_mode: "FILMMAKER MODE" }
+      - conditions: "{{ mode == 'FilmmakerMode' }}"
+        sequence:
+          - action: samsungtv_smart.select_picture_mode
+            data: { entity_id: media_player.<tv_name>, picture_mode: "Standard" }
+      # Older sets only: re-send the current mode so the TV reports the real signal.
+      - conditions:
+          - condition: trigger
+            id: check
+          - "{{ mode == 'FilmmakerModeHDR' }}"
+        sequence:
+          - action: samsungtv_smart.select_picture_mode
+            data: { entity_id: media_player.<tv_name>, picture_mode: "FILMMAKER MODE" }
+```
+
+Use the `picture_mode` values your TV accepts; they are the names `select_picture_mode`
+already works with on your set.
+
 ---
 
 ## Troubleshooting
 
 ### Integration not appearing in Add Integration
 
-Custom integrations installed via HACS do not appear under branded groups (e.g. "Samsung") in the Add Integration search. Use the badge in [Integration Setup](#integration-setup) to open the config flow directly, or search for `samsungtv` (not `samsung`) in the search box.
+Custom integrations installed via the Marketplace (or HACS) do not appear under branded groups (e.g. "Samsung") in the Add Integration search. Use the badge in [Integration Setup](#integration-setup) to open the config flow directly, or search for `samsungtv` (not `samsung`) in the search box.
 
-If the config flow still fails with *"This integration cannot be added from the UI"*, the most likely cause is that the integration files are missing from disk despite HACS showing it as installed — a known issue when migrating from ollo69 (same domain, same folder name).
+If the config flow still fails with *"This integration cannot be added from the UI"*, the most likely cause is that the integration files are missing from disk despite the store showing it as installed — a known issue when migrating from ollo69 (same domain, same folder name).
 
 **Verify files are present:**
 ```bash
 ls /config/custom_components/samsungtv_smart/
 ```
 
-If the folder is missing or empty, use HACS → SamsungTV Smart → ⋮ → **Redownload**, select the version explicitly, then restart Home Assistant.
+If the folder is missing or empty, redownload it — Marketplace: open the **SamsungTV Smart** entry → ⋮ → **Redownload**; HACS (HA < 2026.11): HACS → SamsungTV Smart → ⋮ → **Redownload** — select the version explicitly, then restart Home Assistant.
 
 If the folder exists but the flow still fails, enable DEBUG logging and check for errors on startup:
 ```yaml
@@ -1146,7 +1638,7 @@ pairing / permission popup**, and the log repeats:
 SmartThings authentication succeeds (the TV is discovered and controllable via
 SmartThings), and a manual `curl`/`nc` to ports **8001/8002** returns an
 HTTP 101 handshake — so the ports *look* reachable. Yet the local pairing is
-refused on every authentication method (OAuth2, Integration Link, PAT) and on
+refused on every authentication method (OAuth2, Integration Link, local only) and on
 every TV model/firmware.
 
 **Cause: Home Assistant and the TV are on different subnets / VLANs.** Samsung's
@@ -1187,6 +1679,18 @@ Mitigations built into this fork:
 - Proper handling of invalid WebSocket close opcodes
 - Active connection cleanup to prevent zombie connections
 - Use the **nightly reload automation** above as a preventive measure.
+
+### Power off only switches Art Mode (Frame 2024+)
+
+**Symptom:** turning `switch.<tv_name>_power` (or the media player) off makes a Frame leave Art Mode and show the home screen, or go *into* Art Mode, instead of going to a black-screen standby. The log shows `Sending key KEY_POWER` twice, about 3 s apart.
+
+**Why:** with neither IP Control nor SmartThings, the only power-off left is the remote's `KEY_POWER`, held for 3 s over the WebSocket. On 2024 and newer Frames the TV reads that key as **TV ↔ Art Mode**, however long it is held, so it never reaches standby. Older Frames and non-Frame TVs do go to standby with it. The integration logs a warning the first time this happens.
+
+**Fix — pair IP Control:**
+1. On the TV: **Settings → All Settings → Connection → Network → Expert Settings → IP Remote** → on. On a 2026 Frame this option is only available once **Power On with Mobile** (same menu) is on.
+2. With the TV **on in normal viewing (not Art Mode)**: **Settings → Devices & services → SamsungTV Smart → ⋮ → Reconfigure → IP Control**, tick **Pair now** and accept the prompt on the TV. Leave **Enable IP Control** on; *Switch Art Mode over IP Control* is not needed for power.
+
+Power off then sends IP Control `powerOff`, from TV or Art Mode, and is only trusted once the TV reports `powerOff`; otherwise it falls back to SmartThings, then the remote. If pairing says port 1516 is unreachable although IP Remote is on, this model has no IP Control server, and SmartThings is the only remaining real power off.
 
 ### Art Mode won't turn on from standby (some 2020 Frames)
 
@@ -1333,9 +1837,21 @@ default; SmartThings or IP Control also available).
 media_player.your_tv - SmartThings refused this device 3 times in a row (Forbidden).
 ```
 
-This means the stored **SmartThings device id no longer belongs to your account**
-— not that your API key or token is wrong. The tell: any *other* TV on the same
-credentials keeps working.
+It has two causes, and which TVs are refused tells them apart.
+
+**Every TV on the account is refused → the account has no SmartThings API
+plan.** From **15 December 2026** Samsung deactivates the API keys of owners
+who have not chosen a paid plan (see
+[SmartThings Authentication](#smartthings-authentication)). With two or more
+SmartThings TVs, the integration recognises it and says so in the
+notification. Choose a plan in the SmartThings Developer Center, or stop using
+SmartThings: **Reconfigure → Authentication → No SmartThings (local only)**,
+then set *Power On Method* to Wake-on-LAN or IP Control. With a single TV the
+notification names both causes.
+
+**Only this TV is refused, others on the same credentials work → the stored
+SmartThings device id no longer belongs to your account**, not a wrong key or
+token.
 
 It happens when the TV re-registers under a new id: a **mainboard repair or
 replacement**, a **factory reset**, being **removed and re-added** in the
@@ -1359,6 +1875,30 @@ To fix it:
 
 Your entities, history and automations are preserved — unlike deleting and
 re-adding the integration.
+
+### SmartThings: "Quota exceeded" or "flagged this client as problematic"
+
+```text
+media_player.your_tv - SmartThings refused the request (quota): Quota exceeded.
+Holding SmartThings off for 300s; see the notification
+```
+
+Since Samsung's paid API plans, SmartThings answers some requests with a
+refusal that is about the **account**, not the TV. From Home Assistant 2026.12
+(pysmartthings 4.1.0) the integration tells them apart:
+
+| SmartThings answers | Meaning | What the integration does |
+|---|---|---|
+| **402 Quota exceeded** | The account has no plan with API quota left, or used it up | Stops calling SmartThings for 5 minutes at a time, raises a notification linking [Samsung's plans page](https://developer.smartthings.com/console/service-integrations/manage-plans) |
+| **418 flagged this client as problematic** | Samsung blocked the API client | Same hold and its own notification |
+| **429 Rate limit exceeded** | Too many calls in a short time | Waits a minute, no notification |
+| **5xx server error** | SmartThings' own trouble | Retries on the next poll, logged at debug only |
+
+The power and light sensors follow the same hold, so nothing keeps calling a
+quota that is already gone. Local control (power, keys, sources, Art Mode) is
+not affected, and everything resumes, notification cleared, at the first
+answer. If you do not want a plan: **Reconfigure → Authentication → No
+SmartThings (local only)**.
 
 ### OAuth2 — "Token refresh failed"
 
@@ -1625,8 +2165,18 @@ Frame Art API based on [xchwarze/samsung-tv-ws-api](https://github.com/xchwarze/
 
 WebSocket library: [websocket-client](https://github.com/websocket-client/websocket-client) / [Xchwarze](https://github.com/Xchwarze).
 
+Code contributions: thanks to [@rudizl](https://github.com/rudizl) for a long run of pull requests — IP Control expert picture and eco settings, uploads fitted to how the Frame hangs, Art Store collections in the slideshow, SmartThings power in diagnostics, entity and service translation keys, the full Bulgarian translation, and many careful fixes across the art, gallery and recorder paths.
+
 Special thanks to [@PrestonMcAfee](https://github.com/PrestonMcAfee) and [@potatosalad](https://github.com/potatosalad) for extensive real-world testing across multiple TV generations and detailed bug reports — many of the 8.0.0 reliability fixes exist because of their feedback.
 
 ---
 
 *Licensed under the GNU Lesser General Public License v2.1.*
+
+### External receiver feedback
+
+**External soundbar or receiver status entity** can supply volume and mute from
+an existing media player while the TV uses external speakers. No additional
+polling is added. Select the actual soundbar or receiver, not a group or an
+entity that mirrors this TV; a mirror would create a circular dependency.
+Leave the option empty to keep the TV's own readings.

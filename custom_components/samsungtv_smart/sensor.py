@@ -32,10 +32,12 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from . import async_get_samsungtv_api_key
 from .api.art import SamsungTVAsyncArt, _DeviceLoggerAdapter
@@ -47,6 +49,7 @@ from .api.ipcontrol import (
     SamsungIPControlTransportError,
     SamsungIPControlUnsupportedError,
 )
+from .art_files import art_dir, art_file_url, art_url
 from .const import (
     ART_IDENTIFY_DEBOUNCE,
     CONF_API_KEY,
@@ -60,22 +63,38 @@ from .const import (
     CONF_IS_FRAME_TV,
     CONF_OAUTH_TOKEN,
     CONF_SLIDESHOW_API,
+    CONF_ST_POLL_OFF_INTERVAL,
     CONF_ST_POLL_ON_INTERVAL,
     CONF_WS_NAME,
     DATA_ART_API,
     DATA_CFG,
     DATA_IP_CONTROL_STATE_COORDINATOR,
+    DATA_MOBILEBFF,
+    DATA_ST_POWER,
     DEFAULT_CONTENT_LIST_INTERVAL,
     DEFAULT_IP_CONTROL_POLL_INTERVAL,
     DEFAULT_PORT,
+    DEFAULT_ST_POLL_OFF_INTERVAL,
     DEFAULT_ST_POLL_ON_INTERVAL,
     DOMAIN,
-    ST_POLL_OFF_INTERVAL,
+    IS_FRAME_TV_ART_APP,
+    ST_POLL_OFF_DISABLED,
+    ST_POLL_ON_DISABLED,
     TUNER_INPUT_SOURCES,
     WS_PREFIX,
+    clamp_st_poll_off_interval,
+    clamp_st_poll_on_interval,
     ip_control_port,
+    st_poll_on_retry_delay,
 )
 from .coordinator_entity import ChangedCoordinatorEntity
+from .st_errors import (
+    StErrorKind,
+    backoff_for,
+    classify_st_error,
+    set_st_backoff,
+    st_backoff_active,
+)
 from .token_notify import METHOD_IP_CONTROL, clear_token_problem, notify_token_problem
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,9 +114,31 @@ def _ip_control_poll_interval(entry: ConfigEntry) -> int:
     )
 
 
+def _power_update_interval(entry: ConfigEntry) -> timedelta:
+    """Tick of the SmartThings power coordinator.
+
+    It follows the on-interval, but never 0: at 0 (#490) the coordinator still
+    ticks at the default cadence so the off/Art Mode handling keeps running, and
+    _async_update_data decides whether the cloud is asked at all.
+    """
+    interval = _st_poll_on_interval(entry)
+    if interval == ST_POLL_ON_DISABLED:
+        interval = DEFAULT_ST_POLL_ON_INTERVAL
+    return timedelta(seconds=interval)
+
+
 def _st_poll_on_interval(entry: ConfigEntry) -> int:
     """Configured SmartThings poll cadence (seconds) while the TV is ON."""
-    return entry.options.get(CONF_ST_POLL_ON_INTERVAL, DEFAULT_ST_POLL_ON_INTERVAL)
+    return clamp_st_poll_on_interval(
+        entry.options.get(CONF_ST_POLL_ON_INTERVAL, DEFAULT_ST_POLL_ON_INTERVAL)
+    )
+
+
+def _st_poll_off_interval(entry: ConfigEntry) -> int:
+    """Configured SmartThings keepalive (seconds) while the TV is OFF; 0 = none."""
+    return clamp_st_poll_off_interval(
+        entry.options.get(CONF_ST_POLL_OFF_INTERVAL, DEFAULT_ST_POLL_OFF_INTERVAL)
+    )
 
 
 def _tv_powered_off(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -163,19 +204,87 @@ def _st_child_gate(entity) -> bool:
     automations — and SmartThings keeps publishing it while the TV is off. So
     do NOT stop polling in standby (that froze the light sensor at its last
     value / left it unavailable after a restart while the TV was off); instead
-    fall back to the slow OFF keepalive cadence. When the TV is on, throttle to
-    the configured ST cadence rather than the 15 s module scan interval.
+    fall back to the slow OFF keepalive cadence (``st_poll_off_interval``; with
+    that option at 0 the sensor is not polled while the TV is off and keeps its
+    last value). When the TV is on, throttle to
+    the configured ST cadence rather than the 15 s module scan interval; with
+    the on-interval at 0 (#490) read once when the TV comes on (and once after
+    start-up), then keep the last value while it stays on.
     ``entity`` must expose ``hass``, ``_entry`` and a mutable ``_st_last_poll``.
+
+    Nothing polls while the media player holds SmartThings off for this TV
+    (quota used up, client blocked, rate limited): see st_errors.
     """
-    if _tv_powered_off(entity.hass, entity._entry):
-        interval = ST_POLL_OFF_INTERVAL
+    powered_off = _tv_powered_off(entity.hass, entity._entry)
+    in_art = not powered_off and _tv_in_art_mode(entity.hass, entity._entry)
+    if powered_off or in_art:
+        # Off or showing art: read once when the TV is on again (#490). Noted
+        # before the backoff check, so a power cycle during a backoff is not
+        # forgotten.
+        entity._st_read_pending = True
+    if st_backoff_active(entity.hass, entity._entry.entry_id):
+        return False
+    if powered_off:
+        interval = _st_poll_off_interval(entity._entry)
+        if interval == ST_POLL_OFF_DISABLED:
+            return False
     else:
         interval = _st_poll_on_interval(entity._entry)
+        if interval == ST_POLL_ON_DISABLED:
+            if in_art:
+                # Art counts as off for the cloud at an on-interval of 0, as
+                # for the media player and the power sensors.
+                interval = _st_poll_off_interval(entity._entry)
+                if interval == ST_POLL_OFF_DISABLED:
+                    return False
+            else:
+                # On: one read after the TV came on (or after start-up), then
+                # the last value is kept; a failed read re-arms it
+                # (_st_child_read_failed) with a growing back-off.
+                now = time.monotonic()
+                if not getattr(entity, "_st_read_pending", True):
+                    return False
+                if now < getattr(entity, "_st_retry_at", 0.0):
+                    return False
+                entity._st_read_pending = False
+                entity._st_last_poll = now
+                return True
     now = time.monotonic()
     if now - getattr(entity, "_st_last_poll", 0.0) < interval:
         return False
     entity._st_last_poll = now
     return True
+
+
+def _st_child_read_failed(entity) -> None:
+    """Re-arm the once-per-power-on read after it failed (on-interval 0, #490)."""
+    if _st_poll_on_interval(entity._entry) == ST_POLL_ON_DISABLED:
+        failures = getattr(entity, "_st_retry_failures", 0) + 1
+        entity._st_retry_failures = failures
+        entity._st_read_pending = True
+        entity._st_retry_at = time.monotonic() + st_poll_on_retry_delay(failures)
+
+
+def _st_child_read_ok(entity) -> None:
+    """A child sensor read succeeded: reset the power-on read back-off."""
+    entity._st_retry_failures = 0
+
+
+def _log_st_child_error(entity, what: str, ex: Exception) -> None:
+    """Log a failed SmartThings read of a child sensor, once per kind of failure.
+
+    A refused, over-quota, blocked or rate-limited account is reported by the
+    media player (warning and notification) and holds the cloud off for the
+    whole TV; repeating it here on every poll was only noise. Server errors
+    pass on their own. Anything else is still worth a warning.
+    """
+    kind = classify_st_error(ex)
+    if (seconds := backoff_for(kind)) is not None:
+        set_st_backoff(entity.hass, entity._entry.entry_id, seconds)
+    if kind is StErrorKind.OTHER:
+        _LOGGER.warning("Error updating %s: %s", what, ex)
+    else:
+        _LOGGER.debug("Error updating %s (%s): %s", what, kind, ex)
 
 
 # How long to wait before re-fetching the thumbnail of an Art Store (SAM-*)
@@ -208,28 +317,28 @@ IP_CONTROL_STATE_SENSORS: tuple[SamsungIPControlSensorDescription, ...] = (
     SamsungIPControlSensorDescription(
         key="inputSource",
         source="tv",
-        name="Input Source",
+        translation_key="ip_input_source",
         icon="mdi:import",
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SamsungIPControlSensorDescription(
         key="pictureMode",
         source="tv",
-        name="Picture Mode",
+        translation_key="ip_picture_mode",
         icon="mdi:image-multiple-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SamsungIPControlSensorDescription(
         key="soundMode",
         source="tv",
-        name="Sound Mode",
+        translation_key="ip_sound_mode",
         icon="mdi:music-note",
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SamsungIPControlSensorDescription(
         key="pictureSize",
         source="tv",
-        name="Picture Size",
+        translation_key="ip_picture_size",
         icon="mdi:aspect-ratio",
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
@@ -239,14 +348,14 @@ IP_CONTROL_STATE_SENSORS: tuple[SamsungIPControlSensorDescription, ...] = (
     SamsungIPControlSensorDescription(
         key="mute",
         source="tv",
-        name="Mute",
+        translation_key="ip_mute",
         icon="mdi:volume-mute",
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SamsungIPControlSensorDescription(
         key="volume",
         source="tv",
-        name="Volume",
+        translation_key="ip_volume",
         icon="mdi:volume-high",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -353,19 +462,25 @@ async def async_setup_entry(  # noqa: C901
             is_supported = False
 
         if is_supported:
-            # Persist the flag so future reloads skip this live check
+            # Persist the flag so future reloads skip this live check: True for
+            # a Frame (REST flag), IS_FRAME_TV_ART_APP when the art-app probe
+            # confirmed a non-Frame set. __init__.py needs the difference to
+            # drop only the probe's flag when the option is turned off.
+            flag = IS_FRAME_TV_ART_APP if art_api.art_channel_confirmed else True
             hass.config_entries.async_update_entry(
-                entry, data={**entry.data, CONF_IS_FRAME_TV: True}
+                entry, data={**entry.data, CONF_IS_FRAME_TV: flag}
             )
             _LOGGER.info(
-                "Frame TV confirmed for %s, persisting flag in entry data", host
+                "Frame TV confirmed for %s (%s), persisting flag in entry data",
+                host,
+                "art-app channel" if flag is not True else "FrameTVSupport",
             )
 
     if is_supported:
-        # Create www/frame_art/{entry_id} directory if it doesn't exist
+        # The TV's private Frame Art folder (art_files, #472).
         import os
 
-        www_path = hass.config.path("www", "frame_art", entry.entry_id)
+        www_path = art_dir(hass, entry.entry_id)
         try:
             os.makedirs(www_path, exist_ok=True)
             _LOGGER.debug("Frame Art directory ready: %s", www_path)
@@ -485,6 +600,10 @@ async def async_setup_entry(  # noqa: C901
                         power_coordinator.async_request_refresh(),
                         f"st_power_initial_refresh_{entry.entry_id}",
                     )
+                    # Diagnostics publish the raw report this coordinator holds.
+                    hass.data[DOMAIN].setdefault(entry.entry_id, {})[
+                        DATA_ST_POWER
+                    ] = power_coordinator
             except Exception as ex:
                 _LOGGER.debug("Could not check power consumption capability: %s", ex)
 
@@ -624,6 +743,14 @@ async def async_setup_entry(  # noqa: C901
         )
     else:
         hass.data[DOMAIN][entry.entry_id].pop(DATA_IP_CONTROL_STATE_COORDINATOR, None)
+
+    # Local ambient-light level (LUXL) from the MobileBFF channel. Added for
+    # every entry; available only once the TV reports it. Opt-in (disabled by
+    # default) and diagnostic — the MobileBFF client itself is created by the
+    # select platform and read lazily at runtime.
+    entities.append(
+        SamsungTVAmbientLightSensor(hass, entry, device_name, device_unique_id)
+    )
 
     if entities:
         async_add_entities(entities)
@@ -812,6 +939,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
             "current_artwork": None,
             "artwork_count": None,
             "slideshow_status": None,
+            "slideshow_source": None,
             "api_version": None,
             "current_thumbnail_url": None,
             "tv_powered_off": False,
@@ -824,9 +952,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
             data["art_mode"] = "off"
             # Keep current_thumbnail_url from last known state (for Lovelace display)
             if self._has_current_thumbnail():
-                data["current_thumbnail_url"] = (
-                    f"/local/frame_art/{self._entry.entry_id}/current.jpg"
-                )
+                data["current_thumbnail_url"] = self._current_thumbnail_url()
             # Keep artwork_count from previous data if available
             if self.data and self.data.get("artwork_count") is not None:
                 data["artwork_count"] = self.data["artwork_count"]
@@ -879,7 +1005,12 @@ class FrameArtCoordinator(DataUpdateCoordinator):
                     "Frame Art: art mode is off — skipping the art-only reads "
                     "(current artwork, slideshow) this cycle"
                 )
-                for carried in ("current_artwork", "artwork_count", "slideshow_status"):
+                for carried in (
+                    "current_artwork",
+                    "artwork_count",
+                    "slideshow_status",
+                    "slideshow_source",
+                ):
                     if data[carried] is None and self.data.get(carried) is not None:
                         data[carried] = self.data[carried]
 
@@ -999,9 +1130,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
 
             # If we have a saved thumbnail, use it
             if self._has_current_thumbnail():
-                data["current_thumbnail_url"] = (
-                    f"/local/frame_art/{self._entry.entry_id}/current.jpg"
-                )
+                data["current_thumbnail_url"] = self._current_thumbnail_url()
 
             # Get artwork count (throttled, only if art_mode is on)
             if data["art_mode"] == "on":
@@ -1074,6 +1203,15 @@ class FrameArtCoordinator(DataUpdateCoordinator):
                         slideshow = await self._art_api.get_slideshow_status()
                     if slideshow:
                         data["slideshow_status"] = slideshow.get("value", "off")
+                        # get_slideshow_status also reports WHAT is rotating
+                        # (category, sub-category, type) — publish it so an
+                        # Art Store collection started with "Display All" is
+                        # visible, not just the interval.
+                        data["slideshow_source"] = {
+                            key: slideshow[key]
+                            for key in ("category_id", "sub_category_id", "type")
+                            if slideshow.get(key) not in (None, "")
+                        } or None
             except asyncio.TimeoutError:
                 self._log.debug("Timeout getting slideshow status")
             except Exception as ex:
@@ -1202,10 +1340,16 @@ class FrameArtCoordinator(DataUpdateCoordinator):
         """Check if current thumbnail file exists."""
         import os
 
-        www_path = self._hass.config.path(
-            "www", "frame_art", self._entry.entry_id, "current.jpg"
-        )
+        www_path = art_dir(self._hass, self._entry.entry_id, "current.jpg")
         return os.path.isfile(www_path)
+
+    def _current_thumbnail_url(self) -> str | None:
+        """The dashboard URL of current.jpg, which changes with the file."""
+        return art_file_url(
+            self._hass,
+            self._entry.entry_id,
+            art_dir(self._hass, self._entry.entry_id, "current.jpg"),
+        )
 
     def _clear_store_retry(self, content_id: str) -> None:
         """Clear the Art Store retry cooldown once ``content_id`` is resolved."""
@@ -1409,7 +1553,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
         try:
             import os
 
-            www_path = self._hass.config.path("www", "frame_art", self._entry.entry_id)
+            www_path = art_dir(self._hass, self._entry.entry_id)
 
             def _write_placeholder():
                 os.makedirs(www_path, exist_ok=True)
@@ -1540,7 +1684,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
                 await asyncio.sleep(retry_delays[attempt])
 
         if thumbnail_data:
-            www_path = self._hass.config.path("www", "frame_art", self._entry.entry_id)
+            www_path = art_dir(self._hass, self._entry.entry_id)
 
             def _write_thumbnails():
                 os.makedirs(www_path, exist_ok=True)
@@ -1669,7 +1813,7 @@ class FrameArtCoordinator(DataUpdateCoordinator):
         import os
         import shutil
 
-        www_path = self._hass.config.path("www", "frame_art", self._entry.entry_id)
+        www_path = art_dir(self._hass, self._entry.entry_id)
         subdir = self._subdir_for_content(content_id)
         content_file = f"{content_id.replace(':', '_')}.jpg"
         cached_path = os.path.join(www_path, subdir, content_file)
@@ -1745,7 +1889,7 @@ class FrameArtMetadataSensor(SensorEntity):
         self._device_name = device_name
         self._device_unique_id = device_unique_id
         self._attr_unique_id = f"{entry.entry_id}_art_metadata"
-        self._attr_name = "Art Metadata"
+        self._attr_translation_key = "art_metadata"
         self._attr_native_value: str | None = None
         self._attr_extra_state_attributes: dict[str, Any] = {}
         self._frame_art_entity_id: str | None = None
@@ -1908,8 +2052,9 @@ class FrameArtFolderSensor(SensorEntity):
     _attr_should_poll = True
     # file_list grows with the number of thumbnails and can exceed the
     # recorder's 16 KiB per-state attribute limit on TVs with many artworks.
-    # Keep it live for folder-gallery-card but out of the database history.
-    _unrecorded_attributes = frozenset({"file_list"})
+    # Keep it live for folder-gallery-card but out of the database history,
+    # with file_urls, which also carry this run's access token (#472).
+    _unrecorded_attributes = frozenset({"file_list", "file_urls"})
 
     def __init__(
         self,
@@ -1924,11 +2069,15 @@ class FrameArtFolderSensor(SensorEntity):
         self._entry = entry
         self._subdir = subdir  # "personal", "store", or "other"
         self._attr_unique_id = f"{entry.entry_id}_folder_{subdir}"
-        self._attr_name = f"{device_name} {subdir}"
+        # Named by translation key; the device name is prefixed by HA, it was
+        # repeated here ("The Frame The Frame personal").
+        self._attr_has_entity_name = True
+        self._attr_translation_key = f"art_folder_{subdir}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_unique_id)},
         )
         self._files: list[str] = []
+        self._file_urls: list[str] = []
         self._total_bytes: int = 0
 
     @property
@@ -1945,42 +2094,55 @@ class FrameArtFolderSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """Return file list and metadata compatible with platform:folder."""
-        www_path = self.hass.config.path(
-            "www", "frame_art", self._entry.entry_id, self._subdir
-        )
+        """Return file list and metadata compatible with platform:folder.
+
+        ``file_list`` holds file paths, as platform:folder does; since the
+        files left www (#472) no ``/local/`` URL can be derived from them, so
+        ``file_urls`` gives the URL of each one, in the same order.
+        """
+        www_path = art_dir(self.hass, self._entry.entry_id, self._subdir)
         return {
             "path": f"{www_path}/",
             "filter": "*.jpg",
             "number_of_files": len(self._files),
             "bytes": self._total_bytes,
             "file_list": self._files,
+            "file_urls": self._file_urls,
         }
 
     async def async_update(self) -> None:
         """Scan the subdirectory and refresh file list + total size."""
         import os
 
-        www_path = self.hass.config.path(
-            "www", "frame_art", self._entry.entry_id, self._subdir
-        )
+        www_path = art_dir(self.hass, self._entry.entry_id, self._subdir)
 
-        def _scan() -> tuple[list[str], int]:
-            files: list[str] = []
+        def _scan() -> tuple[list[tuple[str, int]], int]:
+            files: list[tuple[str, int]] = []
             total: int = 0
             if not os.path.isdir(www_path):
                 return files, total
             for fname in sorted(os.listdir(www_path)):
                 if fname.lower().endswith(".jpg"):
                     fpath = os.path.join(www_path, fname)
-                    files.append(fpath)
                     try:
-                        total += os.path.getsize(fpath)
+                        stat = os.stat(fpath)
                     except OSError:
-                        pass
+                        continue
+                    files.append((fpath, int(stat.st_mtime)))
+                    total += stat.st_size
             return files, total
 
-        self._files, self._total_bytes = await self.hass.async_add_executor_job(_scan)
+        files, self._total_bytes = await self.hass.async_add_executor_job(_scan)
+        self._files = [fpath for fpath, _ in files]
+        self._file_urls = [
+            art_url(
+                self.hass,
+                self._entry.entry_id,
+                f"{self._subdir}/{os.path.basename(fpath)}",
+                version=mtime,
+            )
+            for fpath, mtime in files
+        ]
 
 
 class FrameArtOrientationSensor(ChangedCoordinatorEntity, SensorEntity):
@@ -2051,8 +2213,10 @@ class FrameArtSensor(ChangedCoordinatorEntity, SensorEntity):
         self._entry = entry
         self._art_api = art_api
         self._attr_unique_id = f"{entry.entry_id}_frame_art"
-        # Use explicit name instead of has_entity_name to avoid "None" prefix
-        self._attr_name = f"{device_name} Frame Art"
+        # Named by translation key under the TV device; the device name was
+        # repeated in the old explicit name ("The Frame The Frame Frame Art").
+        self._attr_has_entity_name = True
+        self._attr_translation_key = "frame_art"
         self._last_service_result: dict[str, Any] | None = None
 
         # Device info to link with the main TV entity
@@ -2137,6 +2301,13 @@ class FrameArtSensor(ChangedCoordinatorEntity, SensorEntity):
             # Slideshow status
             if data.get("slideshow_status") is not None:
                 attrs["slideshow_status"] = data["slideshow_status"]
+            source = data.get("slideshow_source") or {}
+            if source.get("category_id"):
+                attrs["slideshow_category_id"] = source["category_id"]
+            if source.get("sub_category_id"):
+                attrs["slideshow_sub_category_id"] = source["sub_category_id"]
+            if source.get("type"):
+                attrs["slideshow_type"] = source["type"]
 
             # API version
             if data.get("api_version") is not None:
@@ -2363,9 +2534,7 @@ class FrameArtSensor(ChangedCoordinatorEntity, SensorEntity):
             if thumbnail_data:
                 import os
 
-                www_path = self.hass.config.path(
-                    "www", "frame_art", self._entry.entry_id
-                )
+                www_path = art_dir(self.hass, self._entry.entry_id)
 
                 def _write_thumbnail():
                     if content_id.startswith("MY_F"):
@@ -2390,9 +2559,8 @@ class FrameArtSensor(ChangedCoordinatorEntity, SensorEntity):
                     "service": "get_thumbnail",
                     "success": True,
                     "content_id": content_id,
-                    "thumbnail_url": (
-                        f"/local/frame_art/{self._entry.entry_id}"
-                        f"/{subdir}/{file_name}"
+                    "thumbnail_url": art_url(
+                        self.hass, self._entry.entry_id, f"{subdir}/{file_name}"
                     ),
                     "size": len(thumbnail_data),
                 }
@@ -2413,6 +2581,63 @@ class FrameArtSensor(ChangedCoordinatorEntity, SensorEntity):
         self._last_service_result = result
         self.async_write_ha_state()
         return result
+
+
+class SamsungTVAmbientLightSensor(SensorEntity):
+    """Ambient-light level read locally from the MobileBFF channel.
+
+    The TV reports a ``LUXL`` index in its display registers (0 in the dark,
+    higher in a lit room). It is a device-specific level, NOT lux, so the
+    sensor carries no unit or device class. Local only, no SmartThings; the
+    value comes from the MobileBFF channel, which exists only while the TV is
+    in normal viewing (not off, not Art Mode). Opt-in, diagnostic, because the
+    scale is undocumented and not every model reports it.
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ambient_light"
+    _attr_icon = "mdi:brightness-6"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_should_poll = True
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        device_name: str,
+        device_unique_id: str,
+    ) -> None:
+        """Initialize the ambient-light sensor."""
+        self.hass = hass
+        self._entry = entry
+        self._device_name = device_name
+        self._attr_unique_id = f"{entry.entry_id}_ambient_light"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, device_unique_id)},
+            name=device_name,
+        )
+
+    @property
+    def _client(self):
+        """The MobileBFF client, created by the select platform, or None."""
+        data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        return data.get(DATA_MOBILEBFF) if isinstance(data, dict) else None
+
+    @property
+    def available(self) -> bool:
+        """Available only while the channel is up and a level was reported."""
+        client = self._client
+        return bool(
+            client is not None and client.connected and client.ambient_light is not None
+        )
+
+    @property
+    def native_value(self) -> int | None:
+        """Return the ambient-light level, or None when not reported."""
+        client = self._client
+        return client.ambient_light if client is not None else None
 
 
 class SmartThingsIlluminanceSensor(SensorEntity):
@@ -2475,11 +2700,6 @@ class SmartThingsIlluminanceSensor(SensorEntity):
             model="Frame TV Light Sensor",
         )
 
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        return "Light Level"
-
     async def async_update(self) -> None:
         """Update the sensor value from SmartThings."""
         # Local WS is primary: skip while the TV is off and throttle to the
@@ -2489,9 +2709,11 @@ class SmartThingsIlluminanceSensor(SensorEntity):
         try:
             st_client = await self._get_st_client()
             if not st_client:
+                _st_child_read_failed(self)
                 return
 
             components = await st_client.get_device_status(self._device_id)
+            _st_child_read_ok(self)
 
             if (
                 "main" in components
@@ -2513,7 +2735,8 @@ class SmartThingsIlluminanceSensor(SensorEntity):
                     "Illuminance data not available for %s", self._device_name
                 )
         except Exception as ex:
-            _LOGGER.warning("Error updating illuminance sensor: %s", ex)
+            _st_child_read_failed(self)
+            _log_st_child_error(self, "illuminance sensor", ex)
 
 
 class SmartThingsBrightnessIntensitySensor(SensorEntity):
@@ -2574,11 +2797,6 @@ class SmartThingsBrightnessIntensitySensor(SensorEntity):
             model="Frame TV Light Sensor",
         )
 
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        return "Brightness Intensity"
-
     async def async_update(self) -> None:
         """Update the sensor value from SmartThings."""
         # Local WS is primary: skip while the TV is off and throttle to the
@@ -2588,9 +2806,11 @@ class SmartThingsBrightnessIntensitySensor(SensorEntity):
         try:
             st_client = await self._get_st_client()
             if not st_client:
+                _st_child_read_failed(self)
                 return
 
             components = await st_client.get_device_status(self._device_id)
+            _st_child_read_ok(self)
 
             if (
                 "main" in components
@@ -2612,7 +2832,55 @@ class SmartThingsBrightnessIntensitySensor(SensorEntity):
                     "Brightness intensity data not available for %s", self._device_name
                 )
         except Exception as ex:
-            _LOGGER.warning("Error updating brightness intensity sensor: %s", ex)
+            _st_child_read_failed(self)
+            _log_st_child_error(self, "brightness intensity sensor", ex)
+
+
+# Key the power coordinator adds to the SmartThings powerConsumption dict: True
+# while the TV is off and the last report is only being held.
+POWER_DATA_TV_OFF = "_tv_off"
+
+# A report whose window ended longer ago than this is too old to stand for the
+# current draw. Samsung TVs report every ~15 min (measured: 15 min 11 s on a
+# 2025 Frame), so this allows for one missed report.
+POWER_REPORT_MAX_AGE = timedelta(minutes=35)
+# Longest window accepted as a real report. Right after a restart or a power
+# change SmartThings sent start = 1970-01-01T00:00:00Z (an empty field), which
+# read as a 56-year window; reports are ~15 min, so anything this long is not one.
+POWER_REPORT_MAX_WINDOW = timedelta(hours=2)
+
+
+def power_report_window(data: dict) -> tuple | None:
+    """Return (start, end) of a powerConsumption report, as aware datetimes."""
+    start = dt_util.parse_datetime(str(data.get("start") or ""))
+    end = dt_util.parse_datetime(str(data.get("end") or ""))
+    if start is None or end is None or end <= start:
+        return None
+    if end - start > POWER_REPORT_MAX_WINDOW:
+        return None
+    return start, end
+
+
+def derive_average_power(data: dict, now=None) -> float | None:
+    """Average draw in W over the last report window, from deltaEnergy.
+
+    Samsung TVs fill ``deltaEnergy`` (Wh over the report window) but leave the
+    instantaneous ``power`` at 0 — measured on a QE43LS03FAUXXH in Art Mode:
+    power 0 W for hours while every 15-minute report carried ~13.4 Wh (≈53 W).
+    Returns None when there is nothing trustworthy to derive from: TV off, no
+    window, no energy, or a report too old to describe the present.
+    """
+    if data.get(POWER_DATA_TV_OFF):
+        return None
+    window = power_report_window(data)
+    delta = data.get("deltaEnergy")
+    if window is None or not isinstance(delta, (int, float)) or delta <= 0:
+        return None
+    start, end = window
+    if (now or dt_util.utcnow()) - end > POWER_REPORT_MAX_AGE:
+        return None
+    hours = (end - start).total_seconds() / 3600
+    return round(delta / hours, 1)
 
 
 class SmartThingsPowerCoordinator(DataUpdateCoordinator):
@@ -2640,11 +2908,17 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
         self.device_id = device_id
         self._device_name = device_name
         self._st_last_poll = 0.0
+        # On-interval 0 (#490): a read is owed once the TV is on — set while it
+        # is off or showing art, cleared by a successful read; a failed read is
+        # retried no sooner than _st_retry_at.
+        self._st_read_pending = True
+        self._st_retry_at = 0.0
+        self._st_retry_failures = 0
         super().__init__(
             hass,
             _LOGGER,
             name=f"SmartThings power {entry.title}",
-            update_interval=timedelta(seconds=_st_poll_on_interval(entry)),
+            update_interval=_power_update_interval(entry),
         )
 
     async def _get_st_client(self):
@@ -2670,6 +2944,15 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
     # energy counters (TOTAL_INCREASING) which must keep their last value.
     _INSTANTANEOUS_FIELDS = ("power",)
 
+    def _st_power_read_failed(self, read_once: bool) -> None:
+        """Keep the once-per-power-on read owed after a failure (#490)."""
+        if read_once:
+            self._st_retry_failures += 1
+            self._st_read_pending = True
+            self._st_retry_at = time.monotonic() + st_poll_on_retry_delay(
+                self._st_retry_failures
+            )
+
     async def _async_update_data(self) -> dict:
         """Fetch the powerConsumption dict once, or keep last values."""
         # Local WS is primary: while the TV is truly off (not showing Art),
@@ -2685,21 +2968,46 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
             for field in self._INSTANTANEOUS_FIELDS:
                 if field in data:
                     data[field] = 0
+            # The last deltaEnergy report is kept, but must not be turned into
+            # a power draw while the TV is off.
+            data[POWER_DATA_TV_OFF] = True
+            self._st_read_pending = True
             return data
         # In Art Mode the Frame draws power but the draw barely changes, so poll
-        # at a fixed slow keepalive (ST_POLL_OFF_INTERVAL) rather than the — often
+        # at the slow OFF keepalive (st_poll_off_interval) rather than the — often
         # much faster — "when on" cadence used for responsive channel/picture-mode
         # updates. This decouples the power sensor from the comfort interval.
-        if _tv_in_art_mode(self.hass, self._entry):
+        # With the keepalive at 0 the cloud is not asked while art is showing.
+        in_art = _tv_in_art_mode(self.hass, self._entry)
+        if in_art:
+            # A Frame showing art counts as off: leaving art is a power-on for
+            # the "read once when the TV is on" rule (#490).
+            self._st_read_pending = True
+            off_interval = _st_poll_off_interval(self._entry)
+            if off_interval == ST_POLL_OFF_DISABLED:
+                return self.data or {}
             now = time.monotonic()
-            if now - self._st_last_poll < ST_POLL_OFF_INTERVAL:
+            if now - self._st_last_poll < off_interval:
                 self.logger.debug(
                     "Power sensors: Art Mode, throttling SmartThings poll for %s",
                     self._device_name,
                 )
                 return self.data or {}
+        if st_backoff_active(self.hass, self._entry.entry_id):
+            # Quota used up, client blocked or rate limited (see st_errors).
+            return self.data or {}
+        read_once = (
+            not in_art and _st_poll_on_interval(self._entry) == ST_POLL_ON_DISABLED
+        )
+        if read_once and (
+            not self._st_read_pending or time.monotonic() < self._st_retry_at
+        ):
+            # On, and SmartThings is asked only at power-on (#490): keep the
+            # values read then.
+            return self.data or {}
         st_client = await self._get_st_client()
         if not st_client:
+            self._st_power_read_failed(read_once)
             return self.data or {}
         self._st_last_poll = time.monotonic()
         try:
@@ -2707,15 +3015,22 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
         except Exception as ex:  # pylint: disable=broad-except
             # Keep last values instead of marking every energy sensor
             # unavailable on a transient cloud hiccup.
-            self.logger.debug("Power consumption read failed: %s", ex)
+            kind = classify_st_error(ex)
+            if (seconds := backoff_for(kind)) is not None:
+                set_st_backoff(self.hass, self._entry.entry_id, seconds)
+            self.logger.debug("Power consumption read failed (%s): %s", kind, ex)
+            self._st_power_read_failed(read_once)
             return self.data or {}
+        self._st_retry_failures = 0
+        if read_once:
+            self._st_read_pending = False
         main = components.get("main", {})
         # String capability/attribute names: the dict is keyed that way and it
         # avoids depending on enum names across pysmartthings versions.
         report = main.get("powerConsumptionReport", {}).get("powerConsumption")
         value = getattr(report, "value", None)
         if isinstance(value, dict):
-            return value
+            return {**value, POWER_DATA_TV_OFF: False}
         return self.data or {}
 
 
@@ -2747,11 +3062,15 @@ class SmartThingsPowerConsumptionSensor(ChangedCoordinatorEntity, SensorEntity):
             UnitOfEnergy.KILO_WATT_HOUR,
             1000,  # SmartThings reports Wh; HA wants kWh
         ),
+        # Energy used during the last report window, NOT a running meter: a
+        # TOTAL with last_reset = the window start is what lets the recorder
+        # add each report (TOTAL_INCREASING read a steady ~13 Wh per report as
+        # "no change" and the Energy dashboard stayed near zero).
         "deltaEnergy": (
             "energy_difference",
             "Energy difference",
             SensorDeviceClass.ENERGY,
-            SensorStateClass.TOTAL_INCREASING,
+            SensorStateClass.TOTAL,
             UnitOfEnergy.KILO_WATT_HOUR,
             1000,
         ),
@@ -2795,6 +3114,7 @@ class SmartThingsPowerConsumptionSensor(ChangedCoordinatorEntity, SensorEntity):
         self._attr_state_class = state_class
         self._attr_native_unit_of_measurement = unit
         self._attr_unique_id = f"{coordinator.device_id}_{suffix}"
+        self._attr_translation_key = f"st_{suffix}"
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -2802,20 +3122,46 @@ class SmartThingsPowerConsumptionSensor(ChangedCoordinatorEntity, SensorEntity):
         return DeviceInfo(identifiers={(DOMAIN, self._parent_device_id)})
 
     @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        return self._friendly
-
-    @property
     def native_value(self):
         """Return this field's value from the shared coordinator data."""
-        raw = (self.coordinator.data or {}).get(self._field)
+        data = self.coordinator.data or {}
+        raw = data.get(self._field)
+        if self._field == "power" and not raw:
+            derived = derive_average_power(data)
+            if derived is not None:
+                return derived
         if raw is None:
             return None
         try:
             return round(raw / self._divisor, 3)
         except (TypeError, ValueError):
             return None
+
+    @property
+    def last_reset(self):
+        """Start of the report window, for the per-window deltaEnergy."""
+        if self._field != "deltaEnergy":
+            return None
+        window = power_report_window(self.coordinator.data or {})
+        return window[0] if window else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        """Report window for deltaEnergy; say when power is derived."""
+        data = self.coordinator.data or {}
+        if self._field == "deltaEnergy":
+            window = power_report_window(data)
+            if window is None:
+                return None
+            return {
+                "report_start": window[0].isoformat(),
+                "report_end": window[1].isoformat(),
+            }
+        if self._field != "power":
+            return None
+        if data.get("power") or derive_average_power(data) is None:
+            return None
+        return {"source": "average over the last report (deltaEnergy)"}
 
 
 # Consecutive -32002 answers on a state READ before it is escalated to a
@@ -2828,6 +3174,10 @@ class SmartThingsPowerConsumptionSensor(ChangedCoordinatorEntity, SensorEntity):
 # The Nth consecutive refusal is different: that is a TV stuck in a state it
 # will not read from, so it raises UpdateFailed (ERROR).
 IP_CONTROL_READ_TRANSIENT_TOLERANCE = 5
+
+
+# Shortest gap between two refreshes requested outside the poll schedule.
+IP_CONTROL_REQUEST_REFRESH_COOLDOWN = 1.0
 
 
 class IPControlStateCoordinator(DataUpdateCoordinator):
@@ -2856,6 +3206,16 @@ class IPControlStateCoordinator(DataUpdateCoordinator):
             self._log,
             name=f"IP Control state {entry.title}",
             update_interval=timedelta(seconds=_ip_control_poll_interval(entry)),
+            # The media player asks for a read-back 1 s and 3 s after a
+            # command. HA's default 10 s cooldown would push the second one,
+            # and the read after a second command, back to the end of that
+            # window.
+            request_refresh_debouncer=Debouncer(
+                hass,
+                self._log,
+                cooldown=IP_CONTROL_REQUEST_REFRESH_COOLDOWN,
+                immediate=True,
+            ),
         )
         self._entry = entry
         self._host = host
@@ -2886,6 +3246,40 @@ class IPControlStateCoordinator(DataUpdateCoordinator):
             )
             self._ip_control_token = token
         return self._ip_control
+
+    def _art_may_be_on(self) -> bool:
+        """Whether art can be on the panel behind a ``Gen_<n>`` pictureMode.
+
+        Settling a generated id costs an artModeControl read, and a TV on its
+        home screen or in an app reports one on every poll. So the read is
+        skipped while art is known to be off: the previous snapshot showed a
+        mode other than ``Ambient`` and no art_mode_changed ON broadcast has
+        arrived since it was taken. Anything else asks: no previous snapshot,
+        one from a powered-off TV, one that read ``Ambient`` (which includes a
+        stale id this poll corrected, so a stuck snapshot is asked about on
+        every cycle), or a broadcast ON newer than the snapshot.
+        """
+        data = self.data
+        if not isinstance(data, dict) or data.get("powered_off"):
+            return True
+        tv_states = data.get("tv")
+        mode = tv_states.get("pictureMode") if isinstance(tv_states, dict) else None
+        known_at = data.get("polled_at")
+        if not isinstance(mode, str) or not mode:
+            return True
+        if type(known_at) not in (int, float):
+            return True
+        if mode == "Ambient":
+            return True
+        art_api = (
+            self.hass.data.get(DOMAIN, {})
+            .get(self._entry.entry_id, {})
+            .get(DATA_ART_API)
+        )
+        broadcast = getattr(art_api, "art_mode_last_broadcast", None)
+        if not isinstance(broadcast, tuple) or len(broadcast) != 2:
+            return False
+        return broadcast[0] is True and broadcast[1] >= known_at
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch the getTVStates snapshot over IP Control."""
@@ -2923,6 +3317,25 @@ class IPControlStateCoordinator(DataUpdateCoordinator):
             # computed before the switch.
             polled_at = time.monotonic()
             tv_states = await client.async_get_tv_states()
+
+            # A Gen_<n> pictureMode with the art flag on can be a snapshot the
+            # TV never refreshed after going back to art (#447). Settled here,
+            # once per poll, so every reader of this snapshot sees the same
+            # answer: the media player's cached art state, the picture mode
+            # entities and the tuner check below. Costs nothing unless the TV
+            # reports a generated id, and nothing then either while art is
+            # known to be off (_art_may_be_on).
+            stale_mode = tv_states.get("pictureMode")
+            if (
+                self._art_may_be_on()
+                and await client.async_generated_mode_is_art(stale_mode) is True
+            ):
+                self._log.debug(
+                    "IP Control state: pictureMode %s is stale, art is on the "
+                    "panel; reporting Ambient",
+                    stale_mode,
+                )
+                tv_states = {**tv_states, "pictureMode": "Ambient"}
 
             channel_states: dict[str, Any] = {}
             input_source = tv_states.get("inputSource")

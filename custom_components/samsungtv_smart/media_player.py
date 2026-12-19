@@ -6,16 +6,17 @@ import asyncio
 from collections.abc import Callable
 from datetime import timedelta
 from enum import Enum
+from functools import partial
 import logging
+import math
 import os
 import re
 from socket import error as socketError
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from aiohttp import ClientConnectionError, ClientResponseError, ClientSession
-import async_timeout
 import voluptuous as vol
 from wakeonlan import send_magic_packet
 from websocket import WebSocketTimeoutException
@@ -23,6 +24,7 @@ from websocket import WebSocketTimeoutException
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     ATTR_MEDIA_ENQUEUE,
+    ATTR_MEDIA_EXTRA,
     MediaPlayerDeviceClass,
     MediaPlayerEnqueue,
     MediaPlayerEntity,
@@ -51,7 +53,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import DOMAIN as HA_DOMAIN
 from homeassistant.core import HomeAssistant, SupportsResponse, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
@@ -59,7 +61,11 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 from homeassistant.helpers.service import CONF_SERVICE_ENTITY_ID, async_call_from_config
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util import Throttle
@@ -67,6 +73,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.async_ import run_callback_threadsafe
 
 from . import (
+    async_get_smartthings_api_key,
     get_oauth_refresh_lock,
     get_smartthings_api_key,
     is_invalid_grant_error,
@@ -76,19 +83,30 @@ from . import (
     start_oauth_reauth,
     update_shared_oauth_token,
 )
-from .api.art import SamsungTVAsyncArt
+from .api.art import SamsungTVAsyncArt, parse_matte_options
 from .api.ipcontrol import (
+    ERROR_METHOD_NOT_FOUND,
     PICTURE_MODE_OPTIONS,
+    PowerOffResult,
     SamsungIPControl,
     SamsungIPControlAuthError,
     SamsungIPControlError,
     SamsungIPControlModeLockedError,
     SamsungIPControlUnsupportedError,
+    async_power_off,
 )
 from .api.samsungcast import SamsungCastTube
-from .api.samsungws import App, ArtModeStatus, SamsungTVAsyncRest, SamsungTVWS
+from .api.samsungws import (
+    App,
+    ArtModeStatus,
+    HttpApiError,
+    ResponseError,
+    SamsungTVAsyncRest,
+    SamsungTVWS,
+)
 from .api.smartthings import SmartThingsCapabilityUnsupported, SmartThingsTV, STStatus
 from .api.upnp import SamsungUPnP
+from .art_files import art_dir, art_file_url, art_url
 from .art_mode_guard import (
     ArtModeWriteSuppressed,
     guard_for,
@@ -112,6 +130,7 @@ from .const import (
     ATTR_SHOW,
     ATTR_SHUFFLE,
     ATTR_STATUS,
+    ATTR_SUB_CATEGORY_ID,
     ATTR_TEXT,
     ATTR_WAKE,
     AUTH_METHOD_OAUTH,
@@ -120,12 +139,23 @@ from .const import (
     CONF_APP_LIST,
     CONF_APP_LOAD_METHOD,
     CONF_ART_EXIT_SOURCE,
+    CONF_ART_FOLDER_DELETE,
+    CONF_ART_FOLDER_INTERVAL,
+    CONF_ART_FOLDER_MATTE,
+    CONF_ART_FOLDER_PATH,
+    CONF_ART_FOLDER_PORTRAIT_FILL,
+    CONF_ART_FOLDER_SHUFFLE,
+    CONF_ART_FOLDER_SLIDESHOW,
+    CONF_ART_FOLDER_SYNC,
+    CONF_ART_ON_NON_FRAME,
     CONF_ART_PORT,
     CONF_AUTH_METHOD,
     CONF_CHANNEL_LIST,
+    CONF_CHANNEL_LOGO_MAP,
     CONF_DUMP_APPS,
     CONF_ENABLE_IP_CONTROL,
     CONF_EXT_POWER_ENTITY,
+    CONF_EXTERNAL_AUDIO_ENTITY,
     CONF_IP_CONTROL_ART_MODE,
     CONF_IP_CONTROL_FW_VERSION,
     CONF_IP_CONTROL_MODEL_ID,
@@ -135,12 +165,16 @@ from .const import (
     CONF_OAUTH_TOKEN,
     CONF_PING_PORT,
     CONF_POWER_ON_METHOD,
+    CONF_REPORT_ART_MODE_AS_OFF,
+    CONF_REST_APP_LIST,
+    CONF_REST_APP_POLL_INTERVAL,
     CONF_REST_PORT,
     CONF_SHOW_CHANNEL_NR,
     CONF_SLIDESHOW_API,
     CONF_SOURCE_LIST,
     CONF_ST_ENTRY_UNIQUE_ID,
     CONF_ST_PICTURE_MODE_CAPABILITY,
+    CONF_ST_POLL_OFF_INTERVAL,
     CONF_ST_POLL_ON_INTERVAL,
     CONF_SUPPORTS_GET_BRIGHTNESS,
     CONF_SUPPORTS_GET_COLOR_TEMPERATURE,
@@ -155,13 +189,23 @@ from .const import (
     CONF_WS_NAME,
     DATA_ART_API,
     DATA_CFG,
+    DATA_IP_ART_UNRELIABLE,
     DATA_IP_CONTROL_STATE_COORDINATOR,
     DATA_MOBILEBFF,
     DATA_OPTIONS,
     DEFAULT_APP,
+    DEFAULT_ART_FOLDER_DELETE,
+    DEFAULT_ART_FOLDER_INTERVAL,
+    DEFAULT_ART_FOLDER_MATTE,
+    DEFAULT_ART_FOLDER_PORTRAIT_FILL,
+    DEFAULT_ART_FOLDER_SLIDESHOW,
     DEFAULT_IP_CONTROL_POLL_INTERVAL,
     DEFAULT_PORT,
+    DEFAULT_REPORT_ART_MODE_AS_OFF,
+    DEFAULT_REST_APP_LIST,
+    DEFAULT_REST_APP_POLL_INTERVAL,
     DEFAULT_SOURCE_LIST,
+    DEFAULT_ST_POLL_OFF_INTERVAL,
     DEFAULT_ST_POLL_ON_INTERVAL,
     DEFAULT_TIMEOUT,
     DOMAIN,
@@ -171,6 +215,7 @@ from .const import (
     SERVICE_ART_AVAILABLE,
     SERVICE_ART_CHANGE_MATTE,
     SERVICE_ART_DELETE,
+    SERVICE_ART_FOLDER_SYNC,
     SERVICE_ART_GET_ARTMODE,
     SERVICE_ART_GET_BRIGHTNESS,
     SERVICE_ART_GET_COLOR_TEMPERATURE,
@@ -181,6 +226,7 @@ from .const import (
     SERVICE_ART_GET_THUMBNAIL,
     SERVICE_ART_GET_THUMBNAILS_BATCH,
     SERVICE_ART_IDENTIFY,
+    SERVICE_ART_RECOVER,
     SERVICE_ART_RESTART_APP,
     SERVICE_ART_SELECT_IMAGE,
     SERVICE_ART_SET_ARTMODE,
@@ -199,14 +245,19 @@ from .const import (
     SERVICE_STOP_HUE_SYNC,
     SIGNAL_ART_EXITED,
     SIGNAL_CONFIG_ENTITY,
-    ST_POLL_OFF_INTERVAL,
+    SIGNAL_WAKE_NUDGE,
+    ST_POLL_OFF_DISABLED,
+    ST_POLL_ON_DISABLED,
     STD_APP_LIST,
     TUNER_INPUT_SOURCES,
     WS_PREFIX,
     AppLaunchMethod,
     AppLoadMethod,
     PowerOnMethod,
+    clamp_st_poll_off_interval,
+    clamp_st_poll_on_interval,
     ip_control_port,
+    st_poll_on_retry_delay,
 )
 from .entity import SamsungTVEntity
 from .logo import LOGO_OPTION_DEFAULT, LocalImageUrl, Logo, LogoOption
@@ -216,12 +267,23 @@ from .picture_mode_keys import (
     picture_mode_ip_variant,
     picture_mode_ws_key,
 )
+from .st_errors import (
+    StErrorKind,
+    backoff_for,
+    classify_st_error,
+    clear_st_backoff,
+    set_st_backoff,
+    st_backoff_active,
+)
 from .token_notify import (
     METHOD_IP_CONTROL,
     METHOD_LOCAL,
-    METHOD_SMARTTHINGS,
+    METHOD_SMARTTHINGS_BLOCKED,
+    METHOD_SMARTTHINGS_QUOTA,
     clear_token_problem,
+    forget_smartthings_access,
     notify_token_problem,
+    report_smartthings_access,
 )
 
 ATTR_ART_MODE_STATUS = "art_mode_status"
@@ -234,6 +296,8 @@ ATTR_IP_ADDRESS = "ip_address"
 ATTR_PICTURE_MODE = "picture_mode"
 ATTR_PICTURE_MODE_LIST = "picture_mode_list"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
+
+REST_APP_STATUS_TIMEOUT = 2.0
 
 
 class _SkipPowerOn(Exception):
@@ -323,10 +387,23 @@ MAX_ST_AUTH_ERROR_COUNT = 3
 # TV produced 1591 refusals in two hours). Long enough to be harmless, short
 # enough that a fix is noticed without a restart.
 ST_POLL_AUTH_ERROR_INTERVAL = 300
+# SmartThings failures logged at debug only: transient (5xx, rate limit), or
+# reported by their own warning and notification (quota, blocked client).
+_ST_QUIET_KINDS = (
+    StErrorKind.SERVER,
+    StErrorKind.RATE_LIMITED,
+    StErrorKind.QUOTA,
+    StErrorKind.BLOCKED,
+)
 MEDIA_TYPE_BROWSER = "browser"
 MEDIA_TYPE_KEY = "send_key"
 MEDIA_TYPE_TEXT = "send_text"
 POWER_OFF_DELAY = 20
+# A power-on sent this recently is taken as still under way: another one does
+# not send KEY_POWER again. On sets where that key toggles power, a turn_on and
+# then a select_source sent before the TV read as on switched it back off
+# (#515); the source is applied once the TV is on instead.
+POWER_ON_REPEAT_GUARD = 30
 ST_APP_SEPARATOR = "/"
 ST_UPDATE_TIMEOUT = 5
 
@@ -354,6 +431,18 @@ SUPPORT_SAMSUNGTV_SMART = (
 ST_API_KEY_UPDATE_INTERVAL = timedelta(minutes=30)
 OAUTH_TOKEN_REFRESH_BUFFER = 300  # Refresh OAuth token 5 minutes before expiration
 SCAN_INTERVAL = timedelta(seconds=5)
+
+# Seconds after a command (source, volume, mute, sound mode) at which the IP
+# Control state is read back, so the result shows without waiting for the
+# next poll. The second read catches a TV that is slower to switch input.
+IP_CONTROL_READBACK_DELAYS = (1.0, 3.0)
+# How long a source the user just selected wins over the input the TV reports.
+# Home Assistant re-reads the media player right after the service call, and
+# the cached IP Control input only changes once the TV has switched (often
+# 2 s or more for an HDMI input) and been read back, so without this the
+# source would jump back to the previous input meanwhile. If the TV never
+# reports the new input in that window, the reported one wins again.
+SOURCE_PENDING_GRACE = 10.0
 # Phase 2: background poll period for the authoritative Art Mode state via
 # IP Control. Cheap LAN call (~50–100 ms over HTTPS:1516); matches the
 # SmartThings polling cadence so the art mode switch feels just as
@@ -377,6 +466,9 @@ IP_ART_MODE_MIN_INTERVAL = IP_ART_MODE_REFRESH_INTERVAL.total_seconds() * 0.8
 # Frame's getTVStates had not reached "Ambient" 11 s after it broadcast ON; the
 # switch gives the panel the same 20 s (ART_MODE_PANEL_CONFLICT_WINDOW).
 ART_BROADCAST_GRACE = 20.0
+# IP Control Art Mode reads that must contradict the TV's own art_mode_changed
+# broadcast, past ART_BROADCAST_GRACE, before that reading is set aside (#466).
+IP_ART_CONTRADICTION_READS = 3
 # How long device info has to go unanswered, on a TV we do not believe to be
 # on, before the set counts as off the network entirely (seconds). A Frame
 # displaying artwork is powered up and answers the REST endpoint — the #326
@@ -413,6 +505,9 @@ ART_ON_BROADCAST_GRACE = 10.0
 # without re-pairing. It is a get-only LAN call and the value rarely changes,
 # so a daily refresh is plenty.
 IP_DEVICE_INFO_REFRESH_INTERVAL = timedelta(hours=24)
+
+if TYPE_CHECKING:
+    from .art_folder_sync import ArtFolderSync
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -543,6 +638,12 @@ async def async_setup_entry(
         supports_response=SupportsResponse.OPTIONAL,
     )
     platform.async_register_entity_service(
+        SERVICE_ART_FOLDER_SYNC,
+        {vol.Optional("redate_existing", default=False): cv.boolean},
+        "async_art_folder_sync",
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    platform.async_register_entity_service(
         SERVICE_ART_DELETE,
         {vol.Required(ATTR_CONTENT_ID): cv.string},
         "async_art_delete",
@@ -573,7 +674,10 @@ async def async_setup_entry(
     )
     platform.async_register_entity_service(
         SERVICE_ART_SET_BRIGHTNESS,
-        {vol.Required(ATTR_BRIGHTNESS): vol.All(vol.Coerce(int), vol.Range(0, 100))},
+        {
+            vol.Required(ATTR_BRIGHTNESS): vol.All(vol.Coerce(int), vol.Range(0, 100)),
+            vol.Optional(ATTR_WAKE, default=True): cv.boolean,
+        },
         "async_art_set_brightness",
         supports_response=SupportsResponse.OPTIONAL,
     )
@@ -588,7 +692,8 @@ async def async_setup_entry(
         {
             vol.Required(ATTR_COLOR_TEMPERATURE): vol.All(
                 vol.Coerce(int), vol.Range(-5, 5)
-            )
+            ),
+            vol.Optional(ATTR_WAKE, default=True): cv.boolean,
         },
         "async_art_set_color_temperature",
         supports_response=SupportsResponse.OPTIONAL,
@@ -604,6 +709,7 @@ async def async_setup_entry(
         {
             vol.Required(ATTR_CONTENT_ID): cv.string,
             vol.Required(ATTR_MATTE_ID): cv.string,
+            vol.Optional(ATTR_WAKE, default=True): cv.boolean,
         },
         "async_art_change_matte",
         supports_response=SupportsResponse.OPTIONAL,
@@ -652,6 +758,16 @@ async def async_setup_entry(
         supports_response=SupportsResponse.OPTIONAL,
     )
     platform.async_register_entity_service(
+        SERVICE_ART_RECOVER,
+        {
+            vol.Optional(ATTR_DELAY, default=6.0): vol.All(
+                vol.Coerce(float), vol.Range(min=0, max=30)
+            )
+        },
+        "async_art_recover",
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    platform.async_register_entity_service(
         SERVICE_ART_SET_FAVOURITE,
         {
             vol.Required(ATTR_CONTENT_ID): cv.string,
@@ -671,9 +787,9 @@ async def async_setup_entry(
             # anything not in the preset map.
             vol.Required(ATTR_DURATION): cv.string,
             vol.Optional(ATTR_SHUFFLE, default=True): cv.boolean,
-            vol.Optional(ATTR_CATEGORY_ID, default=2): vol.All(
-                vol.Coerce(int), vol.Range(2, 8)
-            ),
+            vol.Optional(ATTR_CATEGORY_ID, default=2): _SLIDESHOW_CATEGORY,
+            vol.Optional(ATTR_SUB_CATEGORY_ID): cv.string,
+            vol.Optional(ATTR_WAKE, default=True): cv.boolean,
         },
         "async_art_set_slideshow",
         supports_response=SupportsResponse.OPTIONAL,
@@ -685,13 +801,68 @@ async def async_setup_entry(
             # values in minutes. See art_set_slideshow above for rationale.
             vol.Required(ATTR_DURATION): cv.string,
             vol.Optional(ATTR_SHUFFLE, default=True): cv.boolean,
-            vol.Optional(ATTR_CATEGORY_ID, default=2): vol.All(
-                vol.Coerce(int), vol.Range(2, 8)
-            ),
+            vol.Optional(ATTR_CATEGORY_ID, default=2): _SLIDESHOW_CATEGORY,
+            vol.Optional(ATTR_SUB_CATEGORY_ID): cv.string,
+            vol.Optional(ATTR_WAKE, default=True): cv.boolean,
         },
         "async_art_set_auto_rotation",
         supports_response=SupportsResponse.OPTIONAL,
     )
+
+
+# Slideshow source: a My Collection number (2/4/8, the historical input) or a
+# full Art-app category id such as an Art Store collection ("STORE22_C0013").
+_SLIDESHOW_CATEGORY = vol.Any(
+    vol.All(vol.Coerce(int), vol.Range(min=1, max=99)),
+    vol.All(cv.string, vol.Length(min=1)),
+)
+
+
+_SLIDESHOW_DURATIONS = {
+    "off": 0,
+    "3min": 3,
+    "15min": 15,
+    "1h": 60,
+    "12h": 720,
+    "1d": 1440,
+    "7d": 10080,
+}
+
+
+def _slideshow_duration_kept(requested: int, reported) -> int | None:
+    """The interval the TV kept instead of ``requested``, if it read one back.
+
+    Only a different NUMBER counts: some models read the slideshow back as
+    ``off`` while it rotates, so ``off`` (or anything unparsable) proves
+    nothing and returns None, as does a match or a request to stop it.
+    """
+    if requested <= 0:
+        return None
+    try:
+        value = int(str(reported).strip())
+    except (TypeError, ValueError):
+        return None
+    if value <= 0 or value == requested:
+        return None
+    return value
+
+
+def _parse_slideshow_duration(duration) -> int | None:
+    """Return a slideshow duration in minutes, or None if it is not one.
+
+    Accepts the presets above, a bare integer ('30', 30) or a minutes string
+    ('30min'). 0 / 'off' means stop the slideshow.
+    """
+    text = str(duration).strip().lower()
+    if text in _SLIDESHOW_DURATIONS:
+        return _SLIDESHOW_DURATIONS[text]
+    if text.endswith("min"):
+        text = text[:-3].strip()
+    try:
+        minutes = int(text)
+    except ValueError:
+        return None
+    return minutes if minutes >= 0 else None
 
 
 def _get_default_app_info(app_id):
@@ -735,6 +906,17 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     _attr_device_class = MediaPlayerDeviceClass.TV
     _attr_name = None
+    # Keep the last Frame Art service result out of the recorder, as
+    # FrameArtSensor does for last_service_result. art_available stores the
+    # whole artwork list here (~230 bytes per item: 180 items is ~42 kB), past
+    # the recorder's 16 KiB per-state limit — and over that limit the recorder
+    # drops ALL of the entity's attributes for that state, not just this one,
+    # so source, app and sound mode vanished from history as well. The
+    # attribute stays live for templates and cards; it just isn't recorded.
+    _unrecorded_attributes = frozenset({"frame_art_last_result"})
+    # Folder sync runner (None when the option is off). A class default too,
+    # so option updates work on instances built without __init__ (tests).
+    _art_folder_sync: ArtFolderSync | None = None
     # Speaker output on which directVolumeControl was refused; see
     # _update_volume_info. None = no refusal on record.
     _ip_volume_refused_output: str | None = None
@@ -751,12 +933,32 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     _ip_art_getter_supported: bool | None = None
     # Until when an app opened locally stays the running app (monotonic).
     _local_app_hold_until: float = 0.0
+    # Set once the "KEY_POWER can only toggle Art Mode" warning has been logged
+    # for this TV, so turning off a Frame without IP Control or SmartThings
+    # says why once per run instead of on every power off (#437).
+    _warned_ws_only_frame_power_off: bool = False
     # The app a local launch replaced; stale readings of it are ignored
     # during the hold (see _get_running_app).
     _local_app_replaced: str | None = None
     # The app whose icon the media image shows (see _media_icon_app).
     _last_icon_app: str | None = None
     _ip_art_power_off_at: float | None = None
+    _ip_input_source_supported: bool | None = None
+    _ip_input_source_context: tuple | None = None
+    _external_audio_entity: str | None = None
+    _external_audio_unsub: Callable[[], None] | None = None
+    _external_audio_entities: tuple[str, ...] = ()
+    _external_audio_feedback_cache: tuple[float | None, bool | None] | None = None
+    _external_audio_ip_coordinator: Any | None = None
+    _external_audio_ip_unsub: Callable[[], None] | None = None
+    _rest_app_list: dict[str, str] | None = None
+    _rest_app_name: str | None = None
+    _rest_app_id: str | None = None
+    _rest_app_observed_at: float | None = None
+    _rest_app_next_index = 0
+    _rest_app_poll_interval = DEFAULT_REST_APP_POLL_INTERVAL
+    _rest_app_last_poll: float | None = None
+    _report_art_mode_as_off = False
 
     def __init__(
         self,
@@ -906,6 +1108,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 supports_get_color_temperature=config.get(
                     CONF_SUPPORTS_GET_COLOR_TEMPERATURE
                 ),
+                art_on_non_frame=(entry_data or {})
+                .get(DATA_OPTIONS, {})
+                .get(CONF_ART_ON_NON_FRAME, False),
             )
         self._art_api.register_capability_callback(self._persist_art_capability)
         self._art_api.register_port_callback(self._persist_art_port)
@@ -938,7 +1143,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # Last SmartThings input that matched nothing in the source list,
         # so the warning above is logged once per change, not per poll.
         self._last_unmapped_source: str | None = None
+        # When the TV's input list was last re-read over quick settings.
+        self._qs_sources_refreshed_at = 0.0
         self._ip_art_mode: bool | None = None
+        # Consecutive IP Control reads contradicting the art broadcast (#466).
+        self._ip_art_contradictions = 0
         # Consecutive transport-failure count; the cache is cleared once it
         # reaches IP_ART_MODE_MAX_FAILURES so a TV that stops answering on
         # port 1516 (deep standby) cannot pin a stale "art mode on" forever.
@@ -951,6 +1160,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self._ip_art_mode_refresh_unsub: Callable[[], None] | None = None
         self._ip_art_mode_initial_task: asyncio.Task | None = None
         self._ip_device_info_refresh_unsub: Callable[[], None] | None = None
+        self._ip_readback_unsubs: list[Callable[[], None]] = []
+        self._pending_source: tuple[str, float] | None = None
+        self._qs_readback_client = None
+        self._qs_readback_unsub: Callable[[], None] | None = None
         self._ip_device_info_initial_task: asyncio.Task | None = None
 
         # upnp initialization
@@ -975,6 +1188,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         # Store auth method for later use
         self._auth_method = auth_method
+        self._st_entry_uniqueid = st_entry_uniqueid
 
         def api_key_callback() -> str | None:
             """Get current api key - for OAuth, read from entry data after refresh."""
@@ -1071,6 +1285,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         self._st_error_count = 0
         self._st_auth_error_count = 0
+        self._st_account_error: StErrorKind | None = None
         self._st_last_exc = None
         self._st_sources_loaded = False
         # Bumped by every select_picture_mode call, so an older call does not
@@ -1078,9 +1293,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self._picture_mode_seq = 0
         # SmartThings poll throttling: the local WebSocket is the primary state
         # source; SmartThings is only polled for cloud-only data at a slower
-        # cadence (configurable when ON, fixed keepalive when OFF).
+        # cadence (configurable when ON, a configurable keepalive when OFF).
         self._st_last_poll = 0.0
         self._st_poll_on_interval = DEFAULT_ST_POLL_ON_INTERVAL
+        self._st_poll_off_interval = DEFAULT_ST_POLL_OFF_INTERVAL
+        # On-interval 0 (#490): a SmartThings read is owed once the TV is on —
+        # set while it is off or showing art, cleared by a successful read.
+        self._st_on_read_pending = True
+        self._st_on_read_failures = 0
         self._ws_was_connected = False
         self._setvolumebyst = False
 
@@ -1128,6 +1348,26 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._st_api_key = new_token
 
         return self._st_api_key
+
+    async def _async_refresh_st_entry_token(self) -> None:
+        """Use the SmartThings integration's token, renewed if it expired.
+
+        The token is borrowed from the SmartThings integration, which renews
+        it only when it makes a request itself. _update_smartthing_token reads
+        it at most every 30 minutes and never renews it, so an expired token
+        was kept until the integration happened to renew it. Ask for a renewed
+        one before the SmartThings poll and switch to it at once.
+        """
+        if not self._st_entry_uniqueid:
+            return
+        new_token = await async_get_smartthings_api_key(
+            self.hass, self._st_entry_uniqueid
+        )
+        if new_token and new_token != self._st_api_key:
+            self._log.info("SmartThings access token updated")
+            self._update_token_func(new_token, CONF_API_KEY)
+            self._st_api_key = new_token
+            self._st.set_api_key(new_token)
 
     async def _async_refresh_oauth_token(self) -> bool:
         """Refresh OAuth token if needed.
@@ -1475,6 +1715,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 self._ip_control_token_cached = None
             self._ip_absolute_volume_supported = None
             self._ip_art_getter_supported = None
+            self._ip_input_source_supported = None
             return None
 
         port = ip_control_port(entry.data)
@@ -1490,6 +1731,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._ip_control_token_cached = token
             self._ip_absolute_volume_supported = None
             self._ip_art_getter_supported = None
+            self._ip_input_source_supported = None
 
         return self._ip_control_client
 
@@ -1514,6 +1756,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         between and read the stale value. Write state immediately so the new
         ``art_mode_status`` is visible right away.
         """
+        self._apply_external_audio_feedback()
+        self._rest_app_last_poll = None
         self.async_write_ha_state()
         self.hass.async_create_task(self._refresh_ip_art_mode(force=True))
         # Some models (e.g. 2024 Frames where IP Control cannot report the art
@@ -1761,6 +2005,88 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             broadcast = self._latest_art_broadcast()
             if value is not None and broadcast is not None and broadcast[0] != value:
                 self.async_write_ha_state()
+        await self._check_ip_art_contradiction(client, value, power, read_at)
+
+    def _ip_art_reading_unreliable(self) -> bool:
+        """Whether IP Control's Art Mode reading is set aside for this TV."""
+        if self.hass is None:
+            return False
+        data = self.hass.data.get(DOMAIN, {}).get(self._entry_id)
+        return bool(isinstance(data, dict) and data.get(DATA_IP_ART_UNRELIABLE))
+
+    async def _check_ip_art_contradiction(
+        self, client, value: bool | None, power: str | None, read_at: float
+    ) -> None:
+        """Set IP Control's Art Mode reading aside once it contradicts the TV.
+
+        On a 2024 Frame (QN55LS03D, firmware 2130) IP Control kept answering
+        artModeControl=off and getTVStates input HDMI1 / pictureMode
+        Intelligent while the panel showed art. The TV's own Art app knew
+        better: switched with the remote, it broadcast art_mode_changed='on',
+        art_mode_status read on for the 20 s the broadcast outranks a reading,
+        then the IP reading took over again and pinned it at off (#466). With
+        IP Control disabled everything was right, but the TV could no longer
+        be powered off: KEY_POWER only toggles Art Mode on these sets.
+
+        So the reading is set aside, for this TV until the entry reloads, when
+        all of these hold for IP_ART_CONTRADICTION_READS reads in a row:
+
+        - the TV is on (powerControl powerOn) and IP Control reads art off;
+        - the latest art_mode_changed broadcast is 'on', older than
+          ART_BROADCAST_GRACE, and the Art channel still reads on;
+        - IP Control itself refuses pictureModeControl with -32601, which it
+          does while art is on the panel (the none-ambient dispatch map), or
+          answers "Ambient".
+
+        The last condition keeps a spurious 'on' broadcast from setting aside
+        a reading that is right: on a TV really showing an input,
+        pictureModeControl answers that input's picture mode. A frozen Art
+        channel (#248) broadcasts nothing, so it never gets here. The rest of
+        IP Control (power, picture settings) keeps working.
+        """
+        if power != "powerOn" or value is not False:
+            self._ip_art_contradictions = 0
+            return
+        if self._ip_art_reading_unreliable():
+            return
+        broadcast = self._latest_art_broadcast()
+        art_api = getattr(self, "_art_api", None)
+        if not (
+            broadcast is not None
+            and broadcast[0] is True
+            and read_at >= broadcast[1] + ART_BROADCAST_GRACE
+            and getattr(art_api, "art_mode", None) is True
+        ):
+            self._ip_art_contradictions = 0
+            return
+        self._ip_art_contradictions += 1
+        if self._ip_art_contradictions < IP_ART_CONTRADICTION_READS:
+            return
+        try:
+            mode = await client.async_get_picture_mode()
+        except SamsungIPControlUnsupportedError as ex:
+            corroborated = ex.code == ERROR_METHOD_NOT_FOUND
+        except SamsungIPControlError:
+            # No answer either way: decide on a later read.
+            return
+        else:
+            corroborated = mode == "Ambient"
+        if not corroborated:
+            # pictureModeControl reports a real input: IP Control is right and
+            # the broadcast was the odd one out.
+            self._ip_art_contradictions = 0
+            return
+        data = self.hass.data.setdefault(DOMAIN, {}).setdefault(self._entry_id, {})
+        data[DATA_IP_ART_UNRELIABLE] = True
+        self._log.warning(
+            "IP Control on %s reports Art Mode off while the TV announced it is "
+            "on and refuses picture-mode reads as it does in Art Mode; reading "
+            "Art Mode from the Art channel for this TV from now on (IP Control "
+            "stays in use for everything else). This lasts until the "
+            "integration is reloaded",
+            self._host,
+        )
+        self.async_write_ha_state()
 
     def _shared_ip_art_reading(self) -> tuple[bool, float] | None:
         if self.hass is None:
@@ -1845,6 +2171,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     async def async_added_to_hass(self):
         """Set config parameter when add to hass."""
         await super().async_added_to_hass()
+        self._attach_external_audio_listener()
 
         # this will update config options when changed
         self.async_on_remove(
@@ -1859,6 +2186,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 self.hass,
                 f"{SIGNAL_ART_EXITED}_{self._entry_id}",
                 self._on_art_exited,
+            )
+        )
+        # The Art Mode switch asks for a second wake when the TV half-woke.
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{SIGNAL_WAKE_NUDGE}_{self._entry_id}",
+                self._on_wake_nudge,
             )
         )
 
@@ -1921,9 +2256,22 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self._ip_device_info_initial_task = self.hass.async_create_task(
             self._refresh_device_information()
         )
+        # Folder sync (opt-in): start it now that hass is set; the options
+        # listener restarts or stops it when the options change.
+        self._apply_art_folder_sync()
 
     async def async_will_remove_from_hass(self):
         """Run when entity will be removed from hass."""
+        if self._art_folder_sync is not None:
+            self._art_folder_sync.async_stop()
+            self._art_folder_sync = None
+        if self._external_audio_unsub is not None:
+            self._external_audio_unsub()
+            self._external_audio_unsub = None
+        if self._external_audio_ip_unsub is not None:
+            self._external_audio_ip_unsub()
+            self._external_audio_ip_unsub = None
+        self._external_audio_ip_coordinator = None
         if self._ip_art_mode_initial_task is not None:
             self._ip_art_mode_initial_task.cancel()
             self._ip_art_mode_initial_task = None
@@ -1936,6 +2284,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if self._ip_device_info_refresh_unsub is not None:
             self._ip_device_info_refresh_unsub()
             self._ip_device_info_refresh_unsub = None
+        self._cancel_ip_state_readback()
+        if (unsub := getattr(self, "_qs_readback_unsub", None)) is not None:
+            unsub()
+        self._qs_readback_unsub = None
+        self._qs_readback_client = None
+        forget_smartthings_access(self.hass, self._entry_id)
         self._ws.unregister_status_callback()
         await self.hass.async_add_executor_job(self._ws.stop_poll)
 
@@ -1987,8 +2341,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._app_list = double_list[0]
             self._app_list_st = double_list[1]
         else:
-            self._app_list = None if first_load else {}
-            self._app_list_st = None if first_load else {}
+            # No manual app list → discover the TV's own apps (home-screen
+            # tiles over the quick-settings channel, or the legacy WS list).
+            # This must be None, not {}, on a live options update too: {} is a
+            # built list of "no apps" that blocks _gen_installed_app_list from
+            # ever filling it, so emptying the option used to drop every app
+            # until the next full load (#398).
+            self._app_list = None
+            self._app_list_st = None
 
         # load channels list
         self._channel_list = self._get_option(CONF_CHANNEL_LIST, {})
@@ -1997,12 +2357,39 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     def _update_config_options(self, first_load=False):
         """Update config options."""
         self._load_tv_lists(first_load)
+        self._apply_art_folder_sync()
+        rest_apps = self._get_option(CONF_REST_APP_LIST, DEFAULT_REST_APP_LIST)
+        if rest_apps != self._rest_app_list:
+            self._rest_app_list = dict(rest_apps) if isinstance(rest_apps, dict) else {}
+            self._rest_app_name = self._rest_app_id = None
+            self._rest_app_observed_at = None
+            self._rest_app_next_index = 0
+            self._rest_app_last_poll = None
+        interval = self._get_option(
+            CONF_REST_APP_POLL_INTERVAL, DEFAULT_REST_APP_POLL_INTERVAL
+        )
+        if interval != self._rest_app_poll_interval:
+            self._rest_app_poll_interval = interval
+            self._rest_app_last_poll = None
+        self._report_art_mode_as_off = self._get_option(
+            CONF_REPORT_ART_MODE_AS_OFF, DEFAULT_REPORT_ART_MODE_AS_OFF
+        )
         self._use_st_status = self._get_option(CONF_USE_ST_STATUS_INFO, True)
         self._use_channel_info = self._get_option(CONF_USE_ST_CHANNEL_INFO, True)
-        self._st_poll_on_interval = self._get_option(
-            CONF_ST_POLL_ON_INTERVAL, DEFAULT_ST_POLL_ON_INTERVAL
+        self._st_poll_on_interval = clamp_st_poll_on_interval(
+            self._get_option(CONF_ST_POLL_ON_INTERVAL, DEFAULT_ST_POLL_ON_INTERVAL)
+        )
+        self._st_poll_off_interval = clamp_st_poll_off_interval(
+            self._get_option(CONF_ST_POLL_OFF_INTERVAL, DEFAULT_ST_POLL_OFF_INTERVAL)
         )
         self._use_mute_check = self._get_option(CONF_USE_MUTE_CHECK, False)
+        audio_entity = self._get_option(CONF_EXTERNAL_AUDIO_ENTITY)
+        if audio_entity != self._external_audio_entity:
+            self._external_audio_entity = audio_entity
+            self._external_audio_feedback_cache = None
+            self._attr_volume_level = self._attr_is_volume_muted = None
+            if not first_load:
+                self._attach_external_audio_listener()
         self._show_channel_number = self._get_option(CONF_SHOW_CHANNEL_NR, False)
         self._ws.update_app_list(self._app_list)
         self._ws.set_ping_port(self._get_option(CONF_PING_PORT, 0))
@@ -2081,9 +2468,173 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             ex,
         )
 
+    def _attach_external_audio_listener(self) -> None:
+        self._attach_external_audio_ip_listener()
+        target = self._external_audio_entity
+        entities = (
+            (target, *self._speaker_output_entity_ids())
+            if target
+            and target.startswith("media_player.")
+            and target != self.entity_id
+            else ()
+        )
+        if (
+            entities != self._external_audio_entities
+            or self._external_audio_unsub is None
+        ):
+            if self._external_audio_unsub is not None:
+                self._external_audio_unsub()
+                self._external_audio_unsub = None
+            self._external_audio_entities = entities
+            if entities:
+                self._external_audio_unsub = async_track_state_change_event(
+                    self.hass, entities, self._external_audio_state_changed
+                )
+        self._apply_external_audio_feedback()
+
+    @callback
+    def _external_audio_state_changed(self, _event) -> None:
+        before = (self.volume_level, self.is_volume_muted)
+        self._apply_external_audio_feedback()
+        if self._state == MediaPlayerState.ON and before != (
+            self.volume_level,
+            self.is_volume_muted,
+        ):
+            self.async_write_ha_state()
+
+    def _external_audio_feedback(self) -> tuple[float | None, bool | None] | None:
+        """None selects TV feedback; (None, None) means receiver feedback is unknown."""
+        target = self._external_audio_entity
+        if not target or target == self.entity_id:
+            return None
+        internal = self._speaker_output_is_internal()
+        if internal is True:
+            return None
+        if internal is None:
+            return None, None
+        state = self.hass.states.get(target)
+        attrs = (
+            state.attributes
+            if state and state.state not in ("unavailable", "unknown", STATE_OFF)
+            else {}
+        )
+        volume = attrs.get("volume_level")
+        volume = (
+            float(volume)
+            if type(volume) in (int, float)
+            and math.isfinite(volume)
+            and 0 <= volume <= 1
+            else None
+        )
+        mute = attrs.get("is_volume_muted")
+        return volume, mute if isinstance(mute, bool) else None
+
+    @property
+    def volume_level(self) -> float | None:
+        feedback = self._external_audio_feedback_cache
+        return feedback[0] if feedback is not None else self._attr_volume_level
+
+    @property
+    def is_volume_muted(self) -> bool | None:
+        feedback = self._external_audio_feedback_cache
+        return feedback[1] if feedback is not None else self._attr_is_volume_muted
+
+    def _apply_external_audio_feedback(self) -> bool:
+        feedback = self._external_audio_feedback()
+        previous = self._external_audio_feedback_cache
+        self._external_audio_feedback_cache = feedback
+        if feedback != previous:
+            if feedback is None:
+                self._attr_volume_level = self._attr_is_volume_muted = None
+            else:
+                self._attr_volume_level, self._attr_is_volume_muted = feedback
+        return feedback is not None
+
+    def _external_audio_ip_entry(self) -> ConfigEntry | None:
+        entries = getattr(self.hass, "config_entries", None)
+        entry_id = getattr(self, "_entry_id", None)
+        entry = entries.async_get_entry(entry_id) if entries and entry_id else None
+        if (
+            entry is None
+            or not entry.data.get(CONF_IP_CONTROL_TOKEN)
+            or not entry.options.get(CONF_ENABLE_IP_CONTROL, True)
+        ):
+            return None
+        return entry
+
+    def _attach_external_audio_ip_listener(self) -> None:
+        target = self._external_audio_entity
+        coordinator = (
+            self._get_ip_control_state_coordinator()
+            if target
+            and target.startswith("media_player.")
+            and target != self.entity_id
+            and self._external_audio_ip_entry() is not None
+            else None
+        )
+        if coordinator is self._external_audio_ip_coordinator:
+            return
+        if self._external_audio_ip_unsub is not None:
+            self._external_audio_ip_unsub()
+            self._external_audio_ip_unsub = None
+        self._external_audio_ip_coordinator = coordinator
+        if coordinator is not None:
+            self._external_audio_ip_unsub = coordinator.async_add_listener(
+                self._external_audio_ip_updated
+            )
+            self._external_audio_ip_updated()
+
+    @callback
+    def _external_audio_ip_updated(self) -> None:
+        before = (self.volume_level, self.is_volume_muted)
+        self._apply_external_audio_feedback()
+        if self._state == MediaPlayerState.ON and before != (
+            self.volume_level,
+            self.is_volume_muted,
+        ):
+            self.async_write_ha_state()
+
+    def _shared_speaker_is_internal(self) -> bool | None:
+        entry = self._external_audio_ip_entry()
+        if entry is None:
+            return None
+        coordinator = self._get_ip_control_state_coordinator()
+        if not getattr(coordinator, "last_update_success", False):
+            return None
+        data = getattr(coordinator, "data", None)
+        if not isinstance(data, dict) or data.get("powered_off"):
+            return None
+        tv = data.get("tv")
+        observed_at = data.get("polled_at")
+        interval = entry.options.get(
+            CONF_IP_CONTROL_POLL_INTERVAL, DEFAULT_IP_CONTROL_POLL_INTERVAL
+        )
+        if (
+            not isinstance(tv, dict)
+            or type(observed_at) not in (int, float)
+            or not math.isfinite(observed_at)
+            or not 0 <= time.monotonic() - observed_at <= max(30.0, 2 * interval)
+        ):
+            return None
+        # Ambient can report internal volume zero while a receiver handles sound.
+        if str(tv.get("pictureMode", "")).casefold() == "ambient":
+            return None
+        value = tv.get("speakerSelect")
+        if not isinstance(value, str):
+            return None
+        value = value.strip().casefold()
+        if value == "internal":
+            return True
+        if value in ("external", "audioout/optical"):
+            return False
+        return None
+
     async def _update_volume_info(self):
         """Update the volume info."""
         if self._state != MediaPlayerState.ON:
+            return
+
+        if self._apply_external_audio_feedback():
             return
 
         # Prefer local IP Control when this TV implements directVolumeControl.
@@ -2333,6 +2884,16 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 if app_running := self._ws.is_app_running(app_id):
                     if app == replaced and app != running_before:
                         continue
+                    if self._rest_app_id not in (None, app_id):
+                        # Only a newer native reading can displace a REST result.
+                        max_age = (
+                            time.monotonic() - self._rest_app_observed_at
+                            if self._rest_app_observed_at is not None
+                            else self._rest_app_poll_interval
+                        )
+                        if self._ws.is_app_running(app_id, max_age=max_age) is True:
+                            self._rest_app_name = self._rest_app_id = None
+                            self._rest_app_observed_at = None
                     self._running_app = app
                     return
                 if app_running is False:
@@ -2352,6 +2913,92 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         self._running_app = st_running_app or DEFAULT_APP
 
+    async def _async_update_rest_app_status(self) -> None:
+        apps = (
+            self._rest_app_list
+            if self._rest_app_list is not None
+            else DEFAULT_REST_APP_LIST
+        )
+        if (
+            not apps
+            or self._state != MediaPlayerState.ON
+            or self._power_off_in_progress()
+        ):
+            self._rest_app_name = self._rest_app_id = None
+            self._rest_app_observed_at = None
+            self._rest_app_last_poll = None
+            return
+
+        native_apps = self._app_list or {}
+        native_ids = set(native_apps.values())
+        replaced_id = (
+            native_apps.get(self._local_app_replaced)
+            if self._running_app not in (None, DEFAULT_APP)
+            and time.monotonic() < self._local_app_hold_until
+            else None
+        )
+        # Leave known apps to the existing tracker, including its launch hold.
+        entries = [
+            (name, app_id)
+            for name, app_id in apps.items()
+            if app_id != replaced_id
+            and not (
+                app_id in native_ids
+                and self._ws.is_app_running(
+                    app_id, max_age=self._rest_app_poll_interval
+                )
+                is not None
+            )
+        ]
+        if self._rest_app_id not in {app_id for _, app_id in entries}:
+            self._rest_app_name = self._rest_app_id = None
+            self._rest_app_observed_at = None
+        if not entries:
+            self._rest_app_last_poll = None
+            return
+
+        now = time.monotonic()
+        if (
+            self._rest_app_last_poll is not None
+            and 0 <= now - self._rest_app_last_poll < self._rest_app_poll_interval
+        ):
+            return
+        self._rest_app_last_poll = now
+        start = self._rest_app_next_index % len(entries)
+        found_name = found_id = None
+        try:
+            async with asyncio.timeout(REST_APP_STATUS_TIMEOUT):
+                for offset in range(len(entries)):
+                    index = (start + offset) % len(entries)
+                    name, app_id = entries[index]
+                    # Advance before awaiting so one timeout doesn't starve the other apps.
+                    self._rest_app_next_index = (index + 1) % len(entries)
+                    try:
+                        status = await self._rest_api.async_rest_app_status(app_id)
+                    except (
+                        ClientConnectionError,
+                        ClientResponseError,
+                        HttpApiError,
+                        ResponseError,
+                        ValueError,
+                    ) as ex:
+                        self._log.debug("REST app status unavailable: %r", ex)
+                        continue
+                    if (
+                        isinstance(status, dict)
+                        and status.get("id") == app_id
+                        and status.get("visible") is True
+                    ):
+                        found_name, found_id = name, app_id
+                        return
+        except asyncio.TimeoutError:
+            self._log.debug("REST app status polling budget expired")
+        finally:
+            self._rest_app_name, self._rest_app_id = found_name, found_id
+            self._rest_app_observed_at = (
+                time.monotonic() if found_id is not None else None
+            )
+
     def _resolve_source_by_id(self, source_id: str) -> tuple[str, str] | None:
         """Resolve a technical source ID to (display_name, source_key).
 
@@ -2361,18 +3008,104 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if not self._source_list:
             return None
         # source_list is {display_name: source_key}, e.g.
-        # {"Home cinéma": "ST_HDMI3"} or {"PlayStation": "IP_HDMI2"}
-        # Check if source_id matches a SmartThings or IP Control source key.
-        source_keys = (f"ST_{source_id}", f"IP_{source_id}")
+        # {"Home cinéma": "ST_HDMI3"}, {"PlayStation": "IP_HDMI2"} or
+        # {"CINEMA 60": "KEY_HDMI3"}: a source switched by remote key (the
+        # cloud-free choice on a Frame) must map back to its name too, or
+        # media_player.source shows the quick-settings reading instead, which
+        # only refreshes at the IP Control interval.
+        source_keys = tuple(f"{prefix}{source_id}" for prefix in ("ST_", "IP_", "KEY_"))
         for display_name, source_key in self._source_list.items():
             if source_key in source_keys:
                 return (display_name, source_key)
-        # Also check for TV variant (dtv, digitalTv -> ST_TV)
+        # Also check for TV variant (dtv, digitalTv -> ST_TV / KEY_TV)
         if source_id.upper() in ["DTV", "DIGITALTV", "TV"]:
             for display_name, source_key in self._source_list.items():
-                if source_key == "ST_TV":
+                if source_key in ("ST_TV", "KEY_TV"):
                     return (display_name, source_key)
         return None
+
+    def _offers_local_inputs(self) -> bool:
+        """True when the TV's own input list fills in for an empty Source list.
+
+        Only where nothing else names the inputs: no Source list option, and no
+        SmartThings, whose discovery fills the list on its own. A Frame is
+        left out as well. Its inputs were not measured for this, and a Frame
+        2024 renames one through CEC while it is in use ("CINEMA 60" became
+        "Périphérique externe avec CINEMA 60" once the receiver was on), so the
+        name offered would change under an automation.
+        """
+        if getattr(self, "_st", None) or not getattr(
+            self, "_default_source_used", False
+        ):
+            return False
+        return self.support_art_mode == ArtModeSupport.UNSUPPORTED
+
+    def _sync_local_input_sources(self) -> None:
+        """Offer the inputs the TV lists, under the names the TV gives them.
+
+        A 2023 S90C (QE65S90C) with no Source list and no SmartThings listed
+        TV, HDMI2 as "PC" and HDMI4 as "Apple TV" on its quick-settings
+        channel, and the source list was TV, HDMI and the apps: no "PC", and
+        the one "Apple TV" was the app of that title. A name outside the
+        Source list falls through to the app list, so selecting it opened the
+        app, while the current source read "Apple TV" for the box on HDMI4.
+
+        Each HDMI input the TV lists joins the default list. Only connected
+        inputs are listed (HDMI1 and HDMI3, with nothing plugged in, were
+        not), so the list follows the TV as it is re-read. An input whose
+        title is already taken, by an app above all, gets its port added
+        ("Apple TV (HDMI4)"): the app keeps the name that opened it before.
+
+        The key decides the fallback when the quick-settings switch is
+        refused: inputSourceControl where IP Control is paired (it set and
+        read back HDMI3 and HDMI4 on that TV), the remote key otherwise.
+        """
+        if not self._offers_local_inputs():
+            if getattr(self, "_local_inputs_listed", False):
+                # Found to be a Frame after its inputs were listed (the art
+                # channel reports late at startup): back to the default list.
+                self._local_inputs_listed = False
+                if self._default_source_used and not self._st:
+                    self._source_list = dict(DEFAULT_SOURCE_LIST)
+            return
+        client = self._quick_settings()
+        if client is None or not client.sources:
+            # Channel closed (standby), or just reopened and not answered yet:
+            # the client has dropped its inputs. Keep offering the last ones
+            # read. The TV itself is always listed, so an empty list is never
+            # "nothing plugged in".
+            return
+        if not client.apps:
+            # The inputs are listed before the apps are (get.extsources is
+            # sent before get.apptiles), and an input sharing an app's title
+            # takes the port as a suffix. Offered now, "Apple TV" would be the
+            # input and turn into the app, with the input renamed, once the
+            # apps arrive. The apps come from this connection or the cache.
+            return
+        prefix = "KEY"
+        if (
+            self._get_ip_control_client() is not None
+            and getattr(self, "_ip_input_source_supported", None) is not False
+        ):
+            prefix = "IP"
+        source_list = dict(DEFAULT_SOURCE_LIST)
+        taken = {
+            str(name).casefold()
+            for names in (source_list, self._app_list, self._channel_list)
+            for name in names or ()
+        }
+        for title, short_id in client.hdmi_inputs():
+            name = title.strip() or short_id
+            if name.casefold() in taken:
+                name = f"{name} ({short_id})"
+            if name.casefold() in taken:
+                continue
+            taken.add(name.casefold())
+            source_list[name] = f"{prefix}_{short_id}"
+        if source_list != self._source_list:
+            self._log.debug("Sources from the TV's input list: %s", source_list)
+            self._source_list = source_list
+        self._local_inputs_listed = True
 
     def _get_st_sources(self):
         # A manually configured source list must always have priority
@@ -2494,6 +3227,73 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             .get(DATA_IP_CONTROL_STATE_COORDINATOR)
         )
 
+    def _cancel_ip_state_readback(self) -> None:
+        """Drop the read-backs still pending from an earlier command."""
+        unsubs = getattr(self, "_ip_readback_unsubs", None)
+        while unsubs:
+            unsubs.pop()()
+
+    @callback
+    def _schedule_ip_state_readback(self) -> None:
+        """Read the IP Control state back shortly after a command.
+
+        The command's effect (input, volume, mute, sound mode) otherwise shows
+        only at the next poll, up to a full IP Control interval later, and the
+        media player recomputes its source at its own next update after that.
+        A burst of commands keeps only the read-backs of the last one. Nothing
+        is scheduled while the TV is off or IP Control is not active.
+        """
+        if getattr(self, "_state", None) != MediaPlayerState.ON:
+            return
+        if getattr(self, "hass", None) is None or not getattr(self, "_entry_id", None):
+            return
+        if self._get_ip_control_client() is None:
+            return
+        if self._get_ip_control_state_coordinator() is None:
+            return
+        self._cancel_ip_state_readback()
+        if not hasattr(self, "_ip_readback_unsubs"):
+            self._ip_readback_unsubs = []
+        for delay in IP_CONTROL_READBACK_DELAYS:
+            self._ip_readback_unsubs.append(
+                async_call_later(self.hass, delay, self._async_ip_state_readback)
+            )
+
+    def _attach_quick_settings_readback(self) -> None:
+        """Follow the quick-settings channel's pushes with an IP Control read.
+
+        The TV pushes a quick-settings update within a second when a setting
+        changes, an input switch included (the picture modes it offers
+        change), but the push does not say which input is now active. Reading
+        IP Control back after it shows a change made with the remote in 1 to
+        3 s instead of at the next poll. The channel is created by the select
+        platform, possibly after this entity, so this runs at each update and
+        re-attaches when the client changes (reload, reconfigure).
+        """
+        client = self._quick_settings_client()
+        if client is getattr(self, "_qs_readback_client", None):
+            return
+        if (unsub := getattr(self, "_qs_readback_unsub", None)) is not None:
+            unsub()
+        self._qs_readback_unsub = None
+        self._qs_readback_client = client
+        if client is not None:
+            self._qs_readback_unsub = client.add_listener(self._quick_settings_pushed)
+
+    @callback
+    def _quick_settings_pushed(self) -> None:
+        """The quick-settings channel reported a change: read IP Control."""
+        self._schedule_ip_state_readback()
+
+    async def _async_ip_state_readback(self, _now=None) -> None:
+        """Refresh the IP Control state and show the result right away."""
+        coordinator = self._get_ip_control_state_coordinator()
+        if coordinator is None:
+            return
+        await coordinator.async_request_refresh()
+        if self.hass is not None and self.entity_id:
+            self.async_write_ha_state()
+
     def _ip_control_panel_art_cached(self) -> bool | None:
         """Tri-state art state from the cached getTVStates snapshot.
 
@@ -2505,6 +3305,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         safe from a sync property. Independent of the art-mode option — this is
         getTVStates, not the wedge-prone artModeControl flag.
         """
+        if self._ip_art_reading_unreliable():
+            # This TV's getTVStates does not show art (#466).
+            return None
         coordinator = self._get_ip_control_state_coordinator()
         data = getattr(coordinator, "data", None)
         if not isinstance(data, dict) or data.get("powered_off"):
@@ -2629,11 +3432,86 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         return None
 
+    async def _refresh_quick_settings_sources(self) -> None:
+        """Re-read the TV's input list when the active input is read from it.
+
+        The quick-settings channel has no change broadcast for inputs, so an
+        input switched with the remote only shows by asking again. Asking on
+        every media-player poll sent get.extsources every 5 s while the TV was
+        on, Art Mode included. It is paced by the IP Control poll interval
+        instead: the same piece of state, read locally by another path, so the
+        two follow a change at the same speed and one setting governs both.
+
+        Skipped while it cannot matter: an app in front, or IP Control already
+        reporting an input that maps to the source list. _get_source takes
+        those first and never reaches the quick-settings reading. Not skipped
+        when the list also says which inputs are offered: IP Control names the
+        input in use, not the ones that exist, so a device plugged in or
+        unplugged would only show at the next reload.
+        """
+        client = self._quick_settings()
+        if client is None or not client.sources:
+            return
+        if not self._offers_local_inputs():
+            if self._running_app != DEFAULT_APP:
+                return
+            if (ip_input := self._get_ip_control_input_source()) and (
+                self._resolve_source_by_id(ip_input)
+                or (self._source_list and ip_input in self._source_list)
+            ):
+                return
+        interval = self._get_option(
+            CONF_IP_CONTROL_POLL_INTERVAL, DEFAULT_IP_CONTROL_POLL_INTERVAL
+        )
+        now = time.monotonic()
+        if now - getattr(self, "_qs_sources_refreshed_at", 0.0) < interval:
+            return
+        self._qs_sources_refreshed_at = now
+        await client.async_refresh_sources()
+
+    def _quick_settings_input(self) -> str | None:
+        """Map the active external input to its configured display name."""
+        client = self._quick_settings()
+        if client is None:
+            return None
+        for item in client.sources:
+            if item.current:
+                keys = (
+                    f"KEY_{item.short_id}",
+                    f"ST_{item.short_id}",
+                    f"IP_{item.short_id}",
+                )
+                for name, key in (self._source_list or {}).items():
+                    if key in keys:
+                        return name
+                return item.title
+        return None
+
     def _get_source(self):
-        """Return the current input source."""
+        """Return the current input source, holding a just-selected one."""
+        derived = self._derive_source()
+        pending = getattr(self, "_pending_source", None)
+        if pending is None:
+            return derived
+        wanted, since = pending
+        if (
+            derived is None
+            or derived == wanted
+            or self._running_app != DEFAULT_APP
+            or time.monotonic() - since > SOURCE_PENDING_GRACE
+        ):
+            self._pending_source = None
+            return derived
+        self._source = wanted
+        return wanted
+
+    def _derive_source(self):
+        """Return the input source the TV reports."""
         if self.state != MediaPlayerState.ON:
             self._source = None
             return self._source
+
+        self._sync_local_input_sources()
 
         # A running app is more specific than the physical TV input.
         if self._running_app != DEFAULT_APP:
@@ -2654,7 +3532,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         use_st: bool = self._st is not None and self._st.state == STStatus.STATE_ON
         if not use_st:
-            self._source = self._running_app
+            self._source = self._quick_settings_input() or self._running_app
             return self._source
 
         if self._st.source in ["digitalTv", "TV", "dtv"]:
@@ -2670,6 +3548,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 found_source = attr
                 break
         else:
+            if local_input := self._quick_settings_input():
+                self._source = local_input
+                return self._source
             # SmartThings knows which input the TV is on, but no entry in the
             # source list maps to it, so the reported source silently stays at
             # the generic running-app value and looks like "it never updates"
@@ -2774,16 +3655,31 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def _smartthings_keys(self, source_key: str):
         """Manage the SmartThings key commands."""
+        if source_key == "ST_TV" or source_key.startswith("ST_HDMI"):
+            if await self._async_ip_source_fallback(source_key):
+                return True
+            if self._st and self._st.state == STStatus.STATE_ON:
+                try:
+                    await self._st.async_select_source(
+                        "digitalTv" if source_key == "ST_TV" else source_key[3:]
+                    )
+                    return True
+                except (
+                    ClientConnectionError,
+                    ClientResponseError,
+                    asyncio.TimeoutError,
+                ):
+                    self._log.debug("SmartThings input fallback failed")
+            return await self._async_st_key_over_ws(
+                source_key, "input command unavailable"
+            )
+
         if not self._st:
             return await self._async_st_key_over_ws(source_key, "is not configured")
         if self._st.state != STStatus.STATE_ON:
             return await self._async_st_key_over_ws(source_key, "is not available")
 
-        if source_key.startswith("ST_HDMI"):
-            await self._st.async_select_source(source_key.replace("ST_", ""))
-        elif source_key == "ST_TV":
-            await self._st.async_select_source("digitalTv")
-        elif source_key.startswith("ST_VD:"):
+        if source_key.startswith("ST_VD:"):
             if cmd := source_key.replace("ST_VD:", ""):
                 await self._st.async_select_vd_source(cmd)
         elif source_key == "ST_CHUP":
@@ -2810,6 +3706,26 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             raise ValueError(f"Unsupported SmartThings command: {source_key}")
 
         return True
+
+    async def _async_ip_source_fallback(self, source_key: str) -> bool:
+        ws_key = self._ws_key_for_st_key(source_key)
+        expected = self._input_for_ws_key(ws_key) if ws_key else None
+        client = self._get_ip_control_client() if expected is not None else None
+        if client is not None:
+            entries = getattr(getattr(self, "hass", None), "config_entries", None)
+            entry = entries.async_get_entry(self._entry_id) if entries else None
+            context = (
+                id(client),
+                entry.data.get(CONF_IP_CONTROL_FW_VERSION) if entry else None,
+            )
+            if context != self._ip_input_source_context:
+                self._ip_input_source_context = context
+                self._ip_input_source_supported = None
+            if self._ip_input_source_supported is False:
+                return False
+            if await self._async_ip_control_source("IP_" + expected, verify=True):
+                return True
+        return False
 
     def _log_st_error(self, st_error: bool):
         """Log start or end problem in ST communication"""
@@ -2891,8 +3807,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         The local WebSocket is the primary state source, so SmartThings is
         polled only for cloud-only data (channel name, picture/sound mode) at a
-        throttled cadence: the configurable interval while the TV is ON, and a
-        fixed keepalive (``ST_POLL_OFF_INTERVAL``) otherwise. Power-on is
+        throttled cadence: the configurable interval while the TV is ON, and
+        the configurable keepalive (``st_poll_off_interval``, default 300 s)
+        otherwise — or no poll at all while off when that option is 0, which
+        leaves power-on to local detection (#487). With the on-interval at 0
+        there is no periodic poll while on either: only the wake edge below
+        polls, once per power-on (#490). Power-on is
         detected locally: on the *transition* of the local WebSocket to
         connected, force one immediate poll so cloud-only fields refresh right
         away instead of lagging by the throttle interval. We key off the
@@ -2908,8 +3828,20 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         ws_connected = self._ws.is_connected
         wake_edge = ws_connected and not self._ws_was_connected
         self._ws_was_connected = ws_connected
+        if self._st_poll_on_interval == ST_POLL_ON_DISABLED and (
+            not ws_connected or self._art_mode_is_on() is True
+        ):
+            # Off or showing art: the next time the TV is on, read once. A
+            # Frame keeps its WebSocket up in Art Mode, so leaving art gives no
+            # wake edge — this is what makes it count as a power-on (#490).
+            self._st_on_read_pending = True
+        if st_backoff_active(self.hass, self._entry_id):
+            # Quota used up, client blocked or rate limited: the next call
+            # would get the same answer and count against the quota again.
+            return False
         if wake_edge:
             self._st_last_poll = now
+            self._st_on_read_pending = False
             return True
         if self._st_auth_error_count >= MAX_ST_AUTH_ERROR_COUNT:
             # SmartThings is refusing this device id outright. Keep a slow
@@ -2917,27 +3849,54 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             # stop polling at the normal cadence.
             interval = ST_POLL_AUTH_ERROR_INTERVAL
         elif self._state == MediaPlayerState.ON:
+            if self._st_poll_on_interval == ST_POLL_ON_DISABLED:
+                # On, and SmartThings is asked only at power-on: once after the
+                # TV came on (or left Art Mode) unless the wake edge above
+                # already read it, and again only if that read failed — after
+                # a back-off that grows with every failure (const.py).
+                if not self._st_on_read_pending:
+                    return False
+                delay = st_poll_on_retry_delay(self._st_on_read_failures)
+                if now - self._st_last_poll < delay:
+                    return False
+                self._st_last_poll = now
+                self._st_on_read_pending = False
+                return True
             interval = self._st_poll_on_interval
+        elif self._st_poll_off_interval == ST_POLL_OFF_DISABLED:
+            # Off (a Frame showing art included) and the user chose not to
+            # poll the cloud then: the wake edge above still forces a poll.
+            return False
         else:
-            interval = ST_POLL_OFF_INTERVAL
+            interval = self._st_poll_off_interval
         if now - self._st_last_poll >= interval:
             self._st_last_poll = now
             return True
         return False
 
+    def _note_st_read_result(self, ok: bool) -> None:
+        """At on-interval 0, owe the read again after a failure (#490).
+
+        A success resets the back-off; each failure lengthens it
+        (st_poll_on_retry_delay), so a cloud that keeps failing is not asked
+        every 30 s for as long as the TV is on.
+        """
+        if ok:
+            self._st_on_read_failures = 0
+        elif self._st_poll_on_interval == ST_POLL_ON_DISABLED:
+            self._st_on_read_pending = True
+            self._st_on_read_failures += 1
+
     @staticmethod
     def _st_error_is_authorization(exc: Exception) -> bool:
         """True when SmartThings refused the device rather than merely failing.
 
-        pysmartthings does not expose a stable exception class for this, so the
-        check is deliberately loose: the class name and the message are both
-        inspected. A false positive only slows polling down and shows a notice
-        the user can dismiss; a false negative just keeps today's behaviour.
+        A 401 or 403, from pysmartthings or a raw HTTP call; see st_errors for
+        how older pysmartthings releases without the exception classes are
+        read. A false positive only slows polling down and shows a notice the
+        user can dismiss; a false negative just keeps today's behaviour.
         """
-        text = f"{type(exc).__name__} {exc}".lower()
-        return any(
-            marker in text for marker in ("forbidden", "unauthorized", "401", "403")
-        )
+        return classify_st_error(exc) is StErrorKind.REFUSED
 
     def _allow_st_refresh(self) -> bool:
         """Return whether the active SmartThings refresh command should run.
@@ -2974,17 +3933,20 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def _async_st_update(self, **kwargs) -> bool | None:
         """Update SmartThings state of device."""
+        # With the on-interval at 0 the ~1/min refresh command is skipped as
+        # well, otherwise it would cost most of what the option saves (#490).
+        # Decided before the try: a fault here must not pass for a cloud error.
+        allow_refresh = (
+            self._st_poll_on_interval != ST_POLL_ON_DISABLED
+            and self._allow_st_refresh()
+        )
         try:
-            async with async_timeout.timeout(ST_UPDATE_TIMEOUT):
+            async with asyncio.timeout(ST_UPDATE_TIMEOUT):
                 await self._st.async_device_update(
                     self._use_channel_info,
-                    allow_refresh=self._allow_st_refresh(),
+                    allow_refresh=allow_refresh,
                 )
-        except (
-            asyncio.TimeoutError,
-            ClientConnectionError,
-            ClientResponseError,
-        ) as exc:
+        except (asyncio.TimeoutError, ClientConnectionError) as exc:
             self._log.debug("%s - SmartThings error: [%s]", self.entity_id, exc)
             self._st_last_exc = exc
             return False
@@ -2994,7 +3956,16 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             # the whole entity unavailable, and dependent entities (art mode
             # switch, frame art sensor) would wrongly report the TV as off.
             # Local WebSocket control keeps working without SmartThings.
-            if type(exc) is not type(self._st_last_exc):
+            kind = classify_st_error(exc)
+            if kind in _ST_QUIET_KINDS or (
+                isinstance(exc, ClientResponseError) and kind is StErrorKind.OTHER
+            ):
+                # Transient, a raw HTTP error with nothing to act on, or a quota
+                # / blocked client that _note_st_account_error reports itself.
+                self._log.debug(
+                    "%s - SmartThings error (%s): [%s]", self.entity_id, kind, exc
+                )
+            elif type(exc) is not type(self._st_last_exc):
                 self._log.warning(
                     "%s - SmartThings update failed, continuing with local"
                     " control only: %s",
@@ -3005,10 +3976,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                     exc,
                 )
             self._st_last_exc = exc
+            self._note_st_account_error(kind, exc)
             self._note_st_auth_error(exc)
             return False
 
         self._st_last_exc = None
+        self._clear_st_account_error()
         # When this cloud reading was taken. Like the IP Control snapshots and
         # device_info, the SmartThings state describes the TV as of the moment
         # the cloud answered, so _art_mode_is_on() can weigh an art_mode_changed
@@ -3021,8 +3994,57 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 self.entity_id or self._name,
             )
             self._st_auth_error_count = 0
-            clear_token_problem(self.hass, self._entry_id, METHOD_SMARTTHINGS)
+        # Also tells the account-wide check this TV is accepted (no-op when it
+        # already was), so one refused TV among working ones is not taken for
+        # a missing API plan.
+        report_smartthings_access(self.hass, self._entry_id, self._name, False)
         return True
+
+    def _note_st_account_error(self, kind: StErrorKind, exc: Exception) -> None:
+        """Hold the cloud off after a quota, blocked-client or rate-limit answer.
+
+        Unlike a 403, these are not about this TV's device id and do not need
+        three in a row to be sure: the next call gets the same answer and, for
+        a used-up quota, only counts against it again. A quota or blocked
+        client also raises its own notification, once.
+        """
+        if (seconds := backoff_for(kind)) is None:
+            return
+        set_st_backoff(self.hass, self._entry_id, seconds)
+        method = {
+            StErrorKind.QUOTA: METHOD_SMARTTHINGS_QUOTA,
+            StErrorKind.BLOCKED: METHOD_SMARTTHINGS_BLOCKED,
+        }.get(kind)
+        if method is None or getattr(self, "_st_account_error", None) is kind:
+            return
+        self._st_account_error = kind
+        self._log.warning(
+            "%s - SmartThings refused the request (%s): %s. Holding SmartThings "
+            "off for %ds; see the notification",
+            self.entity_id or self._name,
+            kind,
+            exc,
+            seconds,
+        )
+        notify_token_problem(self.hass, self._entry_id, method, self._name)
+
+    def _clear_st_account_error(self) -> None:
+        """SmartThings answered: lift the hold and its notification.
+
+        A hold that simply ran out (a rate limit) needs no clearing: an
+        expired one holds nothing off.
+        """
+        if getattr(self, "_st_account_error", None) is None:
+            return
+        clear_st_backoff(self.hass, self._entry_id)
+        self._log.info(
+            "%s - SmartThings is answering again after %s",
+            self.entity_id or self._name,
+            self._st_account_error,
+        )
+        self._st_account_error = None
+        for method in (METHOD_SMARTTHINGS_QUOTA, METHOD_SMARTTHINGS_BLOCKED):
+            clear_token_problem(self.hass, self._entry_id, method)
 
     def _note_st_auth_error(self, exc: Exception) -> None:
         """Count an authorization refusal and, past the threshold, act on it."""
@@ -3035,21 +4057,24 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if self._st_auth_error_count < MAX_ST_AUTH_ERROR_COUNT:
             return
         self._log.error(
-            "%s - SmartThings refused this device %d times in a row (%s). The "
-            "stored device id is probably no longer valid -- this happens "
-            "after a mainboard repair, or when the TV is re-added in the "
-            "SmartThings app. Slowing polling to %ds; fix it under "
-            "Reconfigure > SmartThings device.",
+            "%s - SmartThings refused this device %d times in a row (%s). "
+            "Either the account has no SmartThings API plan (from 15 December "
+            "2026 Samsung deactivates the keys of owners without one; every TV "
+            "on the account is then refused), or the stored device id is no "
+            "longer valid (after a mainboard repair, or when the TV is re-added "
+            "in the SmartThings app). Slowing polling to %ds; see the "
+            "notification.",
             self.entity_id or self._name,
             self._st_auth_error_count,
             exc,
             ST_POLL_AUTH_ERROR_INTERVAL,
         )
-        notify_token_problem(self.hass, self._entry_id, METHOD_SMARTTHINGS, self._name)
+        report_smartthings_access(self.hass, self._entry_id, self._name, True)
 
     async def async_update(self):
         """Update state of device."""
         start_time = time.monotonic()
+        self._attach_quick_settings_readback()
         try:
             await self._async_update()
         finally:
@@ -3103,10 +4128,13 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def _async_update(self):
         """Perform the actual state update."""
+        self._attach_external_audio_listener()
 
         # Refresh OAuth token if needed (before any SmartThings API call)
         if self._auth_method == AUTH_METHOD_OAUTH:
             await self._async_refresh_oauth_token()
+        elif self._auth_method == AUTH_METHOD_ST_ENTRY and self._st:
+            await self._async_refresh_st_entry_token()
 
         # Required to get source and media title. SmartThings is the fallback
         # data source (cloud-only fields), throttled and gated on local power;
@@ -3115,6 +4143,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if self._st and self._should_poll_st():
             if (st_update := await self._async_st_update()) is not None:
                 st_error = not st_update
+                self._note_st_read_result(st_update)
 
         result = await self._check_status()
         if not self._started_up or not result:
@@ -3163,8 +4192,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             if not self._default_source_used:
                 self._st_sources_loaded = True
 
-        # NB: We are checking properties, not attribute!
-        if self.state == MediaPlayerState.ON:
+        # Use physical state so artwork still gets app and volume updates.
+        if self._state == MediaPlayerState.ON and not self._power_off_in_progress():
             if self._delayed_set_source:
                 difference = (
                     dt_util.utcnow() - self._delayed_set_source_time
@@ -3173,12 +4202,17 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                     self._delayed_set_source = None
                 else:
                     await self._async_select_source_delayed(self._delayed_set_source)
+            await self._refresh_quick_settings_sources()
             await self._async_load_device_info()
+            await self._async_update_rest_app_status()
             await self._update_volume_info()
             self._get_running_app()
             await self._update_media()
 
         if self._state == MediaPlayerState.OFF:
+            self._rest_app_name = self._rest_app_id = None
+            self._rest_app_observed_at = None
+            self._rest_app_last_poll = None
             self._end_of_power_off = None
 
     def send_command(
@@ -3320,17 +4354,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             ):
                 return
 
-        self._log.debug(
-            "New media title is: %s, old media title is: %s, running app is: %s",
-            new_media_title,
-            self._attr_media_title or "<none>",
-            self._running_app,
-        )
-
         remote_access = False
         if new_media_title == ART_MODE_MEDIA_TITLE:
             # Use the currently displayed artwork as the media image, maintained
-            # by the Frame Art coordinator at www/frame_art/<entry>/current.jpg.
+            # by the Frame Art coordinator to its private current.jpg (art_files).
             media_image_url = self._art_mode_media_image()
         elif (
             media_image_url := await self._local_media_image(new_media_title)
@@ -3340,30 +4367,50 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             media_image_url = await self._logo.async_find_match(new_media_title)
             remote_access = media_image_url is not None
 
+        # In Art Mode this runs every update to catch a new artwork; log only
+        # what changed, not one identical line every few seconds.
+        if (
+            new_media_title != self._attr_media_title
+            or media_image_url != self._attr_media_image_url
+        ):
+            self._log.debug(
+                "New media title is: %s, old media title is: %s, running app is: %s",
+                new_media_title,
+                self._attr_media_title or "<none>",
+                self._running_app,
+            )
+
         self._attr_media_title = new_media_title
         self._attr_media_image_url = media_image_url
         self._attr_media_image_remotely_accessible = remote_access
         self._last_icon_app = self._media_icon_app(new_media_title)
 
+    def _mapped_channel_name(self) -> str | None:
+        """Return the configured name for the current tuner channel."""
+        if not self._is_on_tuner():
+            return None
+        channel = self.media_channel
+        if channel is None:
+            return None
+        channel_logo_map = self._get_option(CONF_CHANNEL_LOGO_MAP, {})
+        if not isinstance(channel_logo_map, dict):
+            return None
+        name = channel_logo_map.get(str(channel).strip())
+        return name.strip() if isinstance(name, str) and name.strip() else None
+
     def _art_mode_media_image(self) -> str | None:
         """Return the local URL of the current artwork, if available.
 
         The Frame Art coordinator downloads the currently displayed artwork to
-        ``www/frame_art/<entry_id>/current.jpg`` and exposes it at the matching
-        ``/local/...`` URL. We reuse it as the media image while in Art Mode so
-        the media_player card shows the artwork instead of a generic logo.
-
-        The file is overwritten in place when the artwork changes, so the URL
-        never changes — the browser would keep showing a stale cached image.
-        Append the file's mtime as a cache-busting query parameter.
+        the TV's private Frame Art folder (art_files, #472) and serves it
+        through the integration's art view. We reuse it as the media image
+        while in Art Mode so the media_player card shows the artwork instead
+        of a generic logo. The URL carries the file's mtime, so it changes
+        with the artwork and the browser does not keep a stale copy.
         """
-        rel_path = os.path.join("frame_art", self._entry_id, "current.jpg")
-        abs_path = self.hass.config.path("www", rel_path)
-        try:
-            mtime = int(os.path.getmtime(abs_path))
-        except OSError:
-            return None
-        return f"/local/{rel_path.replace(os.sep, '/')}?v={mtime}"
+        return art_file_url(
+            self.hass, self._entry_id, art_dir(self.hass, self._entry_id, "current.jpg")
+        )
 
     def _get_new_media_title(self):
         """Get the current media title."""
@@ -3380,19 +4427,35 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if art_on:
             return ART_MODE_MEDIA_TITLE
 
+        if self._rest_app_id is not None:
+            return self._rest_app_name
+
         if self._running_app == DEFAULT_APP:
             if self._st and self._st.state != STStatus.STATE_OFF:
                 if self._st.source in ["digitalTv", "TV"]:
-                    if self._st.channel_name and self._st.channel_name != "":
-                        if (
-                            self._show_channel_number
-                            and self._st.channel
-                            and self._st.channel != ""
-                        ):
-                            return self._st.channel_name + " (" + self._st.channel + ")"
-                        return self._st.channel_name
-                    if self._st.channel and self._st.channel != "":
-                        return self._st.channel
+                    channel_name = (self._st.channel_name or "").strip()
+                    channel_number = str(self._st.channel or "").strip()
+                    if (
+                        channel_name
+                        and channel_name.casefold()
+                        not in {
+                            "tv",
+                            "digitaltv",
+                        }
+                        and channel_name != channel_number
+                    ):
+                        if self._show_channel_number and channel_number:
+                            return f"{channel_name} ({channel_number})"
+                        return channel_name
+                    if mapped_channel_name := self._mapped_channel_name():
+                        channel_number = str(
+                            self.media_channel or channel_number
+                        ).strip()
+                        if self._show_channel_number and channel_number:
+                            return f"{mapped_channel_name} ({channel_number})"
+                        return mapped_channel_name
+                    if channel_number:
+                        return channel_number
                     return None
 
                 if (run_app := self._st.channel_name) and run_app != "":
@@ -3421,6 +4484,23 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                             app_name = self._resolve_app_name(run_app)
                             return app_name or run_app
 
+            source = self._get_source()
+            tuner_source = (
+                self._tuner_source_name()
+                if getattr(self, "_source_list", None)
+                else None
+            )
+            if (
+                isinstance(source, str)
+                and (source.casefold() in TUNER_INPUT_SOURCES or source == tuner_source)
+                and self._is_on_tuner()
+                and (mapped_channel_name := self._mapped_channel_name())
+            ):
+                channel_number = str(self.media_channel or "").strip()
+                if self._show_channel_number and channel_number:
+                    return f"{mapped_channel_name} ({channel_number})"
+                return mapped_channel_name
+
         media_title = self._get_source()
         if media_title and media_title != DEFAULT_APP:
             return media_title
@@ -3434,6 +4514,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         one's icon (Swisscom blue TV showed SmartThings', then YouTube
         showed Swisscom's). The running app only when no app has that name.
         """
+        if self._rest_app_id is not None:
+            return None
         apps = self._app_list or {}
         if media_title:
             wanted = media_title.casefold()
@@ -3445,7 +4527,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         return self._running_app
 
     async def _tv_app_icon_url(self, media_title: str | None = None) -> str | None:
-        """A media image URL for the running app's own icon, fetched from the TV.
+        """A media image URL for the current app's own icon, fetched from the TV.
 
         The home-screen tiles name each app's icon file and get.icon returns
         it (a 152x152 PNG) over the quick-settings channel. It replaces the
@@ -3453,10 +4535,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         Each icon is fetched once and kept in memory; the URL is a marker
         served by async_get_media_image, so nothing is written to disk.
         """
-        app_name = self._media_icon_app(media_title)
-        if app_name is None or not self._app_list:
-            return None
-        app_id = self._app_list.get(app_name)
+        app_id = self._rest_app_id
+        if app_id is None:
+            app_name = self._media_icon_app(media_title)
+            if app_name is None or not self._app_list:
+                return None
+            app_id = self._app_list.get(app_name)
         client = self._quick_settings_client()
         tile = client.find_app(app_id) if client and app_id else None
         if tile is None or not tile.icon_path:
@@ -3482,8 +4566,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         """Get local media image if available."""
         if not self._get_option(CONF_USE_LOCAL_LOGO, True):
             return None
-        app_id = media_title
-        if self._running_app != DEFAULT_APP:
+        app_id = self._rest_app_id or media_title
+        if self._rest_app_id is None and self._running_app != DEFAULT_APP:
             if run_app_id := self._app_list.get(self._running_app):
                 app_id = run_app_id
 
@@ -3495,26 +4579,36 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     def _speaker_output_is_internal(self) -> bool | None:
         """Return whether the TV's speaker output is its internal speakers.
 
-        Read from the Speaker Select entity's published state (IP Control or
-        SmartThings variant — whichever this entry created). Returns None when
-        unknown (no such entity, or it is unavailable), so callers keep the
-        default behaviour instead of guessing.
+        Prefer fresh shared IP status, then the Speaker Select entity published
+        by this entry (IP Control or SmartThings). None means the output is
+        unknown; callers must not treat that as evidence of external speakers.
         """
+        if (shared := self._shared_speaker_is_internal()) is not None:
+            return shared
         output = self._speaker_output_state()
         if output is None:
             return None
         return "internal" in output.lower()
 
-    def _speaker_output_state(self) -> str | None:
-        """The Speaker Select entity's published state, or None when unknown."""
+    def _speaker_output_entity_ids(self) -> tuple[str, ...]:
+        entry_id = getattr(self, "_entry_id", None)
+        if entry_id is None:
+            return ()
         registry = er.async_get(self.hass)
-        for entity in registry.entities.get_entries_for_config_entry_id(self._entry_id):
-            if entity.domain != "select" or not (
+        return tuple(
+            entity.entity_id
+            for entity in registry.entities.get_entries_for_config_entry_id(entry_id)
+            if entity.domain == "select"
+            and (
                 entity.unique_id.endswith("_ip_control_speaker_select")
                 or entity.unique_id.endswith("_st_media_output")
-            ):
-                continue
-            state = self.hass.states.get(entity.entity_id)
+            )
+        )
+
+    def _speaker_output_state(self) -> str | None:
+        """The Speaker Select entity's published state, or None when unknown."""
+        for entity_id in self._speaker_output_entity_ids():
+            state = self.hass.states.get(entity_id)
             if state is None or state.state in ("unavailable", "unknown"):
                 return None
             return state.state
@@ -3681,12 +4775,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # whole time — the veto fires before the panel truth below can be
         # consulted). Gating on ON keeps the 2024-Frame fix intact, since a
         # genuinely visible foreground app only happens while the TV is on.
-        if self._state == MediaPlayerState.ON and self._running_app not in (
-            None,
-            DEFAULT_APP,
+        if self._state == MediaPlayerState.ON and (
+            self._rest_app_id is not None
+            or self._running_app not in (None, DEFAULT_APP)
         ):
             return False
-        if self._ip_art_mode is not None:
+        if self._ip_art_mode is not None and not self._ip_art_reading_unreliable():
             override = self._art_broadcast_overrides(self._ip_art_mode_at)
             return self._ip_art_mode if override is None else override
         # Without an IP reading (not paired, the read failing — or, until
@@ -3795,6 +4889,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # silently break after a re-pairing changes the entry_id, with no
         # obvious link back to this entity from the error alone.
         data = {ATTR_IP_ADDRESS: self._host, ATTR_CONFIG_ENTRY_ID: self._entry_id}
+        if physical_input := self._get_ip_control_input_source():
+            data["input_source"] = physical_input
 
         # Panel resolution as the TV reports it ("3840x2160"). Consumers that
         # send images to the TV (the upload card) use it to avoid pushing more
@@ -3861,6 +4957,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     def media_content_type(self):
         """Return the content type of current playing media."""
         if self._state == MediaPlayerState.ON:
+            if self._rest_app_id is not None:
+                return MediaType.APP
             if self._running_app == DEFAULT_APP:
                 if self.media_channel:
                     return MediaType.CHANNEL
@@ -3869,10 +4967,23 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         return None
 
     @property
+    def app_name(self) -> str | None:
+        if self._state != MediaPlayerState.ON:
+            return None
+        if self._rest_app_id is not None:
+            return self._rest_app_name
+        if self._running_app not in (None, DEFAULT_APP):
+            return self._running_app
+        return None
+
+    @property
     def app_id(self):
         """ID of the current running app."""
         if self._state != MediaPlayerState.ON:
             return None
+
+        if self._rest_app_id is not None:
+            return self._rest_app_id
 
         if self._app_list_st and self._running_app != DEFAULT_APP:
             if app := self._app_list_st.get(self._running_app):
@@ -3894,6 +5005,13 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if self._power_off_in_progress():
             return MediaPlayerState.OFF
 
+        if (
+            self._report_art_mode_as_off
+            and self._state == MediaPlayerState.ON
+            and self._art_mode_is_on() is True
+        ):
+            return MediaPlayerState.OFF
+
         return self._state
 
     @property
@@ -3904,6 +5022,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._get_st_sources()
 
         self._gen_installed_app_list()
+        self._sync_local_input_sources()
 
         source_list = []
         source_list.extend(list(self._source_list))
@@ -3998,6 +5117,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         """Turn the media player on."""
         cmd_power_on = "KEY_POWER"
         cmd_power_art = "KEY_POWER"
+        if self._report_art_mode_as_off and self._art_mode_is_on() is True:
+            if set_art_mode:
+                return False
+            await self.async_send_command(cmd_power_art)
+            return True
+
         if set_art_mode:
             if self._ws.artmode_status == ArtModeStatus.Off:
                 # art mode from on
@@ -4014,6 +5139,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         if self.state != MediaPlayerState.OFF:
             return False
+
+        if self._ws.power_on_requested_within(POWER_ON_REPEAT_GUARD):
+            self._log.debug(
+                "Power on %s: a power-on is already under way; not sending "
+                "another power key, which would toggle the TV back off",
+                self._host,
+            )
+            return True
 
         result = True
         # A WS KEY_POWER only wakes the TV when the remote-control channel can
@@ -4150,6 +5283,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def async_set_art_mode(self):
         """Turn the media player on setting in art mode."""
+        if self._report_art_mode_as_off and self._art_mode_is_on() is True:
+            return
         if (
             self._state == MediaPlayerState.ON
             and self.support_art_mode == ArtModeSupport.PARTIAL
@@ -4183,12 +5318,32 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     async def async_turn_off(self):
         """Turn the media player off.
 
-        Frame TV + SmartThings: use SmartThings REST switch/off which
-        reliably powers off regardless of current state (ON or Art Mode).
-        The WS KEY_POWER hold only toggles between ON and Art Mode on
-        Frame 2024 and never truly powers off.
-        Falls back to WS for non-Frame TVs or when SmartThings is absent.
+        IP Control powerOff first when it is paired: a real standby from TV
+        or Art Mode, confirmed by reading the power state back — the same
+        order the power switch uses. Then, on a Frame, SmartThings REST
+        switch/off, which also powers off from either state. The WS KEY_POWER
+        hold is the last resort: on 2024+ Frames it only toggles between TV
+        and Art Mode and never reaches standby (#437).
         """
+        ip_result = await self._async_ip_control_turn_off()
+        if ip_result is PowerOffResult.OFF:
+            return
+
+        if (
+            not self._st
+            and self.support_art_mode != ArtModeSupport.UNSUPPORTED
+            and self._get_ip_control_client() is None
+            and not self._warned_ws_only_frame_power_off
+        ):
+            self._warned_ws_only_frame_power_off = True
+            self._log.warning(
+                "Turning off with neither IP Control nor SmartThings: only the "
+                "remote's KEY_POWER is left, and on 2024 and newer Frames it "
+                "switches between TV and Art Mode instead of going to standby. "
+                "Pair IP Control (Reconfigure → IP Control) for a real, "
+                "confirmed power off"
+            )
+
         if self._st and self.support_art_mode != ArtModeSupport.UNSUPPORTED:
             try:
                 await self._st.async_turn_off()
@@ -4201,20 +5356,97 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             except Exception:
                 self._log.debug("SmartThings turn_off failed, falling back to WS")
 
+        if ip_result is PowerOffResult.UNKNOWN:
+            # Re-validated before any KEY_POWER (#542): the TV accepted the
+            # powerOff and never said it was still on. A TV entering standby
+            # stops answering, and a KEY_POWER would switch it back on.
+            self._log.warning(
+                "IP Control power off was accepted, then the TV neither "
+                "confirmed standby nor reported being on; treating it as off "
+                "and not sending KEY_POWER, which would switch it back on"
+            )
+            self._mark_powered_off()
+            await self._async_switch_entity(False)
+            return
+
         result = await self.hass.async_add_executor_job(self._turn_off)
         if result:
             await self._async_switch_entity(False)
 
+    def _mark_powered_off(self) -> None:
+        """Record a power-off we sent, for the state machine's grace window."""
+        self._ws.set_power_off_request()
+        self._end_of_power_off = dt_util.utcnow() + timedelta(seconds=POWER_OFF_DELAY)
+
+    async def _async_ip_control_turn_off(self) -> PowerOffResult | None:
+        """Power off over IP Control; None when it could not be used or failed.
+
+        ``powerControl`` powerOff is a real standby from TV or Art Mode, unlike
+        a KEY_POWER that a Frame reads as TV <-> Art Mode. OFF means handled.
+        STILL_ON or None fall back to SmartThings / the remote, as the power
+        switch does. UNKNOWN (accepted, then no clear powerOn) may still go to
+        SmartThings, whose off is a real standby, but never to KEY_POWER.
+        """
+        client = self._get_ip_control_client()
+        if client is None:
+            return None
+        if self._power_off_in_progress():
+            return PowerOffResult.OFF
+        sent_at = time.monotonic()
+        try:
+            result = await async_power_off(
+                client,
+                standby_announced=lambda: self._standby_announced_since(sent_at),
+            )
+        except SamsungIPControlError as ex:
+            self._log.debug("IP Control power off failed (%s); falling back", ex)
+            return None
+        if result is not PowerOffResult.OFF:
+            self._log.debug("IP Control power off not confirmed (%s)", result)
+            return result
+
+        self._mark_powered_off()
+        await self._async_switch_entity(False)
+        self._log.debug("Turned off via IP Control")
+        return result
+
+    def _standby_announced_since(self, mark: float) -> bool:
+        """Whether the TV announced go_to_standby after ``mark`` (monotonic)."""
+        art_api = getattr(self, "_art_api", None)
+        heard = getattr(art_api, "standby_last_broadcast", None)
+        return heard is not None and heard >= mark
+
     async def async_toggle(self):
-        """Toggle the power on the media player."""
-        if (
-            self.state == MediaPlayerState.ON
-            and self.support_art_mode != ArtModeSupport.UNSUPPORTED
+        """Toggle the power on the media player.
+
+        With "Toggle Art Mode on Power" set on a Frame, toggle switches between
+        TV and Art Mode instead of powering off, like a short press of the Frame
+        remote's power button: from Art Mode it goes back to the TV, while
+        watching it goes to Art Mode. From standby it still turns the TV on.
+        Art Mode is looked up first because, with "Report media player off in
+        Art Mode", the state reads off while the art is showing.
+        """
+        if self.support_art_mode != ArtModeSupport.UNSUPPORTED and self._get_option(
+            CONF_TOGGLE_ART_MODE, False
         ):
-            if self._get_option(CONF_TOGGLE_ART_MODE, False):
+            if self._art_mode_is_on() is True:
+                await self._async_leave_art_mode_for_toggle()
+                return
+            if self.state == MediaPlayerState.ON:
                 await self.async_set_art_mode()
                 return
         await super().async_toggle()
+
+    async def _async_leave_art_mode_for_toggle(self) -> None:
+        """Go from Art Mode back to the TV for the symmetric power toggle."""
+        if self.support_art_mode == ArtModeSupport.PARTIAL:
+            # No art channel to write to: a short KEY_POWER is the Frame's own
+            # TV <-> Art Mode toggle.
+            await self.async_send_command("KEY_POWER")
+            return
+        result = await self.async_art_set_artmode(False)
+        if "error" in result:
+            self._log.warning("Toggle: could not leave Art Mode (%s)", result["error"])
 
     async def async_volume_up(self):
         """Volume up the media player."""
@@ -4222,6 +5454,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             return
         if not await self._async_ip_control_volume_step(up=True):
             await self.async_send_command("KEY_VOLUP")
+        self._schedule_ip_state_readback()
+        if self._apply_external_audio_feedback():
+            return
         if self.volume_level is not None:
             self._attr_volume_level = min(1.0, self.volume_level + 0.01)
 
@@ -4231,6 +5466,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             return
         if not await self._async_ip_control_volume_step(up=False):
             await self.async_send_command("KEY_VOLDOWN")
+        self._schedule_ip_state_readback()
+        if self._apply_external_audio_feedback():
+            return
         if self.volume_level is not None:
             self._attr_volume_level = max(0.0, self.volume_level - 0.01)
 
@@ -4260,10 +5498,19 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def async_mute_volume(self, mute):
         """Set mute state."""
+        await self._async_mute_volume(mute)
+        self._schedule_ip_state_readback()
+
+    async def _async_mute_volume(self, mute):
+        """Set mute state, without the read-back."""
         if self._state != MediaPlayerState.ON:
             return
 
-        if self.is_volume_muted is not None and mute == self.is_volume_muted:
+        # Use the optimistic value to avoid sending the same mute toggle twice.
+        if (
+            self._attr_is_volume_muted is not None
+            and mute == self._attr_is_volume_muted
+        ):
             return
 
         # With an external receiver/soundbar, the TV remote's KEY_MUTE is
@@ -4302,6 +5549,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
     async def async_set_volume_level(self, volume):
         """Set the volume level."""
+        await self._async_set_volume_level(volume)
+        self._schedule_ip_state_readback()
+
+    async def _async_set_volume_level(self, volume):
+        """Set the volume level, without the read-back."""
         if self._state != MediaPlayerState.ON:
             return
 
@@ -4372,15 +5624,15 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self.send_command("KEY_STOP")
 
     def media_next_track(self):
-        """Send next track command."""
-        if self.media_channel:
+        """Send next track command: next channel on live TV, else fast-forward."""
+        if self._is_on_tuner():
             self.send_command("KEY_CHUP")
         else:
             self.send_command("KEY_FF")
 
     def media_previous_track(self):
-        """Send the previous track command."""
-        if self.media_channel:
+        """Send the previous track command: previous channel on live TV, else rewind."""
+        if self._is_on_tuner():
             self.send_command("KEY_CHDOWN")
         else:
             self.send_command("KEY_REWIND")
@@ -4413,7 +5665,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         return await self.async_send_command(url, CMD_OPEN_BROWSER)
 
-    async def _async_ip_control_source(self, source_key: str) -> bool:
+    async def _async_ip_control_source(
+        self, source_key: str, *, verify: bool = False
+    ) -> bool:
         """Select an input source through local Samsung IP Control."""
         input_source = source_key.removeprefix("IP_")
         if not input_source:
@@ -4428,10 +5682,29 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             )
             return False
 
+        source_written = False
         try:
             selected_source = await client.async_set_input_source(input_source)
+            source_written = True
+            if verify:
+                await asyncio.sleep(ST_FALLBACK_VERIFY_DELAY)
+                states = await client.async_get_tv_states()
+                if states.get("inputSource") != input_source:
+                    self._log.debug("Local input command was not confirmed")
+                    return False
+                self._ip_input_source_supported = True
+        except SamsungIPControlUnsupportedError as ex:
+            if (
+                not source_written
+                and self._ip_input_source_supported is None
+                and not self._panel_may_be_ambient()
+            ):
+                self._ip_input_source_supported = False
+            self._log.debug("IP Control input source is unavailable: %s", ex)
+            return False
         except SamsungIPControlError as ex:
-            self._log.error("IP Control input source %s failed: %s", input_source, ex)
+            log = self._log.debug if verify else self._log.error
+            log("IP Control input source %s failed: %s", input_source, ex)
             return False
 
         # Keep media_player.source and the existing diagnostic input-source
@@ -4532,7 +5805,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                         if not await self._async_ip_control_source(this_key):
                             return False
                     elif this_key.startswith("ST_"):
-                        await self._smartthings_keys(this_key)
+                        sent = await self._smartthings_keys(this_key)
+                        if not sent and (
+                            this_key == "ST_TV" or this_key.startswith("ST_HDMI")
+                        ):
+                            # Later keys must not land on the previous input.
+                            return False
                     else:
                         await self.async_send_command(this_key)
 
@@ -4546,32 +5824,105 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         return await self.async_send_command(source_key)
 
+    def _tuner_source_name(self) -> str | None:
+        """Return the source list entry that selects the TV tuner, if any."""
+        if not self._source_list:
+            return None
+        for name, key in self._source_list.items():
+            if key in ("ST_TV", "KEY_TV", "KEY_DTV") or (
+                isinstance(name, str) and name.casefold() in TUNER_INPUT_SOURCES
+            ):
+                return name
+        return None
+
+    def _is_on_tuner(self) -> bool:
+        """Return True when the TV is showing its tuner (live TV).
+
+        media_channel alone is not enough: neither IP Control nor SmartThings
+        always reports a channel number, even on the tuner (#452), and without
+        one next/previous used to send FF/REWIND, which do nothing on live TV.
+        """
+        if self._state != MediaPlayerState.ON or self._running_app != DEFAULT_APP:
+            return False
+        if self._rest_app_id is not None:
+            return False
+        if self.media_channel:
+            return True
+        tuner = self._tuner_source_name()
+        return tuner is not None and self._source == tuner
+
+    def _resolve_channel_name(self, channel: str) -> str | None:
+        """Map a channel name ("Rai 1", "RAI1") to its channel_list value.
+
+        Voice assistants send the channel by name (#452). Matched ignoring case,
+        spaces and punctuation, so "Rai 1", "RAI1" and "rai-1" are the same.
+        """
+        if not self._channel_list:
+            return None
+
+        def _norm(value: str) -> str:
+            return "".join(ch for ch in value.casefold() if ch.isalnum())
+
+        wanted = _norm(channel)
+        if not wanted:
+            return None
+        for name, value in self._channel_list.items():
+            if _norm(str(name)) == wanted:
+                return str(value)
+        return None
+
     async def _async_set_channel_source(self, channel_source=None):
-        """Select the source for a channel."""
+        """Select the source for a channel.
+
+        Raises instead of only logging, so a channel change that cannot happen
+        is visible to its caller (#452): Alexa and scripts used to get "OK"
+        while the TV did nothing.
+        """
 
         if not channel_source:
             if self._running_app == DEFAULT_APP:
                 return True
-            self._log.error("Current source invalid for channel")
-            return False
+            # A bare channel number (as voice assistants send it) while an app
+            # is running: switch to the tuner first instead of failing (#452).
+            if not (channel_source := self._tuner_source_name()):
+                raise ServiceValidationError(
+                    f"Cannot change channel while {self._running_app} is running: "
+                    "no TV tuner source in the source list"
+                )
+            self._log.debug(
+                "Channel without source while %s is running: switching to %s",
+                self._running_app,
+                channel_source,
+            )
 
         if self._source == channel_source:
             return True
 
         if channel_source not in self._source_list:
-            self._log.error("Invalid channel source: %s", channel_source)
-            return False
+            raise ServiceValidationError(
+                f"Invalid channel source: {channel_source} (not in the source list)"
+            )
 
         await self.async_select_source(channel_source)
         if self._source != channel_source:
-            self._log.error("Error selecting channel source: %s", channel_source)
-            return False
+            raise HomeAssistantError(
+                f"Could not switch to the channel source {channel_source}"
+            )
         await asyncio.sleep(3)
 
         return True
 
     async def _async_set_channel(self, channel):
         """Set a specific channel."""
+
+        channel = str(channel).strip()
+        if not channel.startswith("http") and not channel.split("@")[0].isdigit():
+            # Voice assistants send the channel by name ("Rai 1"): look it up in
+            # the channel list ("Rai 1" -> "1@TV"). Resolved before the URL test,
+            # so a name that maps to a stream URL works too (#452).
+            if resolved := self._resolve_channel_name(channel):
+                self._log.debug("Channel name %s resolved to %s", channel, resolved)
+                channel = resolved
 
         if channel.startswith("http"):
             await self.async_play_media(MediaType.URL, channel)
@@ -4585,9 +5936,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         try:
             cv.positive_int(channel_no)
-        except vol.Invalid:
-            self._log.error("Channel must be positive integer")
-            return False
+        except vol.Invalid as ex:
+            raise ServiceValidationError(
+                f"Unknown channel {channel!r}: use a channel number, or a name "
+                "from the channel list in the integration options"
+            ) from ex
 
         if not await self._async_set_channel_source(channel_source):
             return False
@@ -4648,6 +6001,39 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if method != CMD_RUN_APP_REST and not self._app_launch_ignored_logged:
             self.hass.async_create_task(
                 self._async_check_app_launched(bare_app_id, method)
+            )
+
+    async def _async_launch_app_with_data(self, app_data: str, launch_data) -> None:
+        """Launch an app with deep-link data (``extra.launch_data``, #518).
+
+        The data go to the TV as ``params.data`` of ``ms.application.start``,
+        unchanged: which keys an app reads is up to that app, the integration
+        knows none of them. Only that launch carries data, so the REST and
+        remote launch methods are refused rather than silently dropping it.
+        Whether an app that is already open handles a new deep link is also up
+        to the app.
+        """
+        if not isinstance(launch_data, dict):
+            raise ServiceValidationError(
+                "extra.launch_data must be a mapping, for example {id: '11077'}"
+            )
+        app_cmd = app_data.split("@")
+        app_id = app_cmd[0].strip()
+        if len(app_cmd) > 1 and app_cmd[1].strip() != CMD_RUN_APP:
+            raise ServiceValidationError(
+                "Launch data is sent with the WebSocket launch "
+                f"(ms.application.start): '@{app_cmd[1].strip()}' cannot carry it"
+            )
+        if self._app_list and (app_id_from_list := self._app_list.get(app_id)):
+            app_id = app_id_from_list
+        if self.state != MediaPlayerState.ON:
+            raise HomeAssistantError("The TV must be on to launch an app with data")
+        if not await self.hass.async_add_executor_job(
+            partial(self._ws.run_app, app_id, launch_data=launch_data)
+        ):
+            raise HomeAssistantError(
+                f"Could not send the launch of {app_id} with its data: the "
+                "TV's control channel is not connected"
             )
 
     async def _async_check_app_launched(self, app_id: str, method: str) -> None:
@@ -4806,7 +6192,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         # Launch an app
         elif media_type == MediaType.APP:
-            await self._async_launch_app(media_id)
+            extra = kwargs.get(ATTR_MEDIA_EXTRA) or {}
+            if (launch_data := extra.get("launch_data")) is not None:
+                await self._async_launch_app_with_data(media_id, launch_data)
+            else:
+                await self._async_launch_app(media_id)
 
         # Send custom key
         elif media_type == MEDIA_TYPE_KEY:
@@ -4890,8 +6280,63 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self._art_write_guard().note_source_switch()
 
     @callback
+    def _on_wake_nudge(self) -> None:
+        """The Art Mode switch saw a half-woken TV: wake it again."""
+        self.hass.async_create_task(self._async_wake_nudge())
+
+    async def _async_wake_nudge(self) -> None:
+        """Re-send the configured wake to a TV that answers but reads as off.
+
+        #319: the magic packet brought a Frame's network up but not its panel.
+        From 13:12:42 it answered REST as PowerState=standby, the Art Mode
+        switch waited 20 s for "on", and the panel stayed dark until a second
+        power-on five minutes later woke it in 1.4 s. The one KEY_POWER of a
+        power-on goes out first, while the TV is still unreachable, so it times
+        out, and nothing was sent again once the TV could hear.
+
+        Only an idempotent wake is sent here: the configured SmartThings ON, IP
+        Control powerOn or WOL. Never KEY_POWER, a toggle that turns off a set
+        that is already booting, or one that woke into Art Mode while it still
+        reports standby (2025 Frames do).
+        """
+        if self.state != MediaPlayerState.OFF:
+            return
+        method = PowerOnMethod(
+            self._get_option(CONF_POWER_ON_METHOD, PowerOnMethod.WOL.value)
+        )
+        self._log.debug(
+            "Power on %s: the TV answers but still reads as off; re-sending the "
+            "%s wake (never KEY_POWER)",
+            self._host,
+            method.name,
+        )
+        if method == PowerOnMethod.SmartThings and self._st:
+            await self._st.async_turn_on()
+            return
+        if method == PowerOnMethod.IPControl:
+            ip_client = self._get_ip_control_client()
+            if ip_client is not None:
+                try:
+                    await ip_client.async_power_on()
+                    return
+                except SamsungIPControlError as ex:
+                    self._log.debug(
+                        "IP Control power-on nudge for %s failed (%s); using WOL",
+                        self._host,
+                        ex,
+                    )
+        await self.hass.async_add_executor_job(self._send_wol_packet)
+
+    @callback
     def _on_art_exited(self) -> None:
-        """Art Mode was turned off from Home Assistant: apply the exit source."""
+        """Art Mode was turned off from Home Assistant: apply the exit source.
+
+        Must be a ``@callback`` like its sibling ``_on_wake_nudge``: without it
+        Home Assistant runs a plain dispatcher target in an executor thread, and
+        ``async_create_task`` then raises from that thread, so the exit-source
+        switch never fired and every Art-Mode-off logged a RuntimeError (the
+        dispatcher swallowed it). On the event loop the task is scheduled.
+        """
         self.hass.async_create_task(self._async_apply_art_exit_source())
 
     async def _async_apply_art_exit_source(self) -> None:
@@ -4930,18 +6375,31 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # The panel is on — Art Mode was just left — even if the media player
         # state still reads OFF from Art Mode: going through the turn-on path
         # here would send a power key to a TV that is already on.
-        await self._async_select_source(source, assume_on=True)
+        try:
+            await self._async_select_source(source, assume_on=True)
+        except HomeAssistantError as ex:
+            # A background task, not a service call: nobody would see the
+            # exception, so log it (a channel the option names may be invalid).
+            self._log.warning(
+                "Art exit source '%s' could not be applied: %s", source, ex
+            )
 
     async def async_select_source(self, source):
         """Select input source."""
         await self._async_select_source(source)
+        self._schedule_ip_state_readback()
 
     async def _async_select_source(self, source, *, assume_on: bool = False):
         """Select input source; ``assume_on`` skips the power-on handling."""
+        self._rest_app_last_poll = None
         running_app = DEFAULT_APP
         self._delayed_set_source = None
 
-        if not assume_on and self.state != MediaPlayerState.ON:
+        if (
+            not assume_on
+            and self.state != MediaPlayerState.ON
+            and not (self._report_art_mode_as_off and self._art_mode_is_on() is True)
+        ):
             if await self._async_turn_on():
                 self._delayed_set_source = source
                 self._delayed_set_source_time = dt_util.utcnow()
@@ -4979,8 +6437,16 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log_unsupported_source(source)
             return
 
+        # A completed source switch invalidates the previous app reading.
+        self._rest_app_name = self._rest_app_id = None
+        self._rest_app_observed_at = None
         self._running_app = running_app
         self._source = source
+        # Hold an input switch over the TV's report until it catches up; an
+        # app is reported through the running app instead.
+        self._pending_source = (
+            (source, time.monotonic()) if running_app == DEFAULT_APP else None
+        )
 
         # Reflect the new source on the card right away instead of waiting for
         # the next scheduled poll (~SCAN_INTERVAL). Recompute the media title /
@@ -5021,7 +6487,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 # wait for smartthings available
                 return
 
-        await self.async_select_source(source)
+        try:
+            await self.async_select_source(source)
+        except HomeAssistantError as ex:
+            # Runs from the update loop after a power-on, not from a service
+            # call: an exception here would fail the update, so log it instead.
+            self._log.warning(
+                "Delayed source '%s' could not be applied: %s", source, ex
+            )
 
     def _quick_settings_client(self):
         """The TV's local quick-settings channel client, open or not."""
@@ -5072,15 +6545,33 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if client is None:
             return False
         match = _SOURCE_KEY_ID.match(source_key)
-        target = client.find_source(match.group(1) if match else "", source)
+        short_id = match.group(1) if match else ""
+        target = client.find_source(short_id, source)
         if target is None:
-            return False
+            # A Frame 2023 answers get.extsources with an empty list and ignores
+            # KEY_HDMIx, but lists its inputs as home-screen tiles, and
+            # launch.app on one switched the input at once (#413).
+            return await self._async_local_source_tile(client, source, short_id)
         if not await client.async_launch_source(target.source_id):
             return False
         self._log.debug(
             "Source '%s' selected locally (%s) over the quick-settings channel",
             source,
             target.source_id,
+        )
+        return True
+
+    async def _async_local_source_tile(
+        self, client, source: str, short_id: str
+    ) -> bool:
+        """Switch input by launching its home-screen tile; False to fall back."""
+        tile = client.find_source_tile(short_id, source)
+        if tile is None or not await client.async_launch_app(tile.tile_id):
+            return False
+        self._log.debug(
+            "Source '%s' selected locally through its home-screen tile (%s)",
+            source,
+            tile.tile_id,
         )
         return True
 
@@ -5124,6 +6615,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         """Select sound mode: the TV's own quick setting first, then SmartThings."""
         if await self._async_local_sound_mode(sound_mode):
             self.async_write_ha_state()
+            self._schedule_ip_state_readback()
             return
         if not self._st:
             raise HomeAssistantError(
@@ -5131,6 +6623,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 "offer it right now (with a receiver on, only Standard)."
             )
         await self._st.async_set_sound_mode(sound_mode)
+        self._schedule_ip_state_readback()
 
     async def async_select_picture_mode(self, picture_mode):
         """Select picture mode: SmartThings first, WS key when it is needed.
@@ -5392,6 +6885,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         try:
             status = await self._art_api.get_artmode()
             result = {"service": "art_get_artmode", "status": status}
+            if status is None:
+                # A bare null left the user guessing (#442): say it is the TV
+                # that stayed silent, not an Art Mode state.
+                result["error"] = "The TV did not answer the Art Mode request"
             self._store_art_result(result)
             return result
         except Exception as ex:
@@ -5410,7 +6907,21 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         )
         try:
             applied = await self._art_api.set_artmode(enabled)
-            result = {"service": "art_set_artmode", "success": True, "enabled": enabled}
+            # Only a confirmed change is a success. set_artmode returns False
+            # when neither the TV's answer nor an art_mode_changed broadcast
+            # came back; reporting success then hid a dead art channel (#442).
+            result = {
+                "service": "art_set_artmode",
+                "success": bool(applied),
+                "enabled": enabled,
+            }
+            if not applied:
+                result["error"] = (
+                    "The TV did not confirm the Art Mode change"
+                    if self._art_api.last_set_artmode_sent
+                    else "The request never reached the TV: the Art Mode "
+                    "channel is not open"
+                )
             self._store_art_result(result)
             if applied and not enabled:
                 self.hass.async_create_task(self._async_apply_art_exit_source())
@@ -5489,6 +7000,21 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if (info := self._device_info) and (device := info.get("device")):
             resolution = device.get("resolution")
         return panel_size(resolution)
+
+    async def _async_art_rotation(self) -> str | None:
+        """How the panel hangs ("landscape" / "portrait"), or None if unread.
+
+        Uploads are fitted to it: a landscape-hung Frame never displays a
+        photo taller than its 2160 px panel (see _image_prep.fit_box). A short
+        timeout: an unanswered read must not hold an upload, and None falls
+        back to the landscape box, which every Frame displays.
+        """
+        try:
+            async with asyncio.timeout(5):
+                return await self._art_api.get_current_rotation()
+        except Exception as ex:  # noqa: BLE001 - never block an upload on this
+            self._log.debug("Frame Art: could not read the panel rotation: %s", ex)
+            return None
 
     async def _panel_shows_art(self) -> bool | None:
         """getTVStates.pictureMode == "Ambient", or None when it cannot be read.
@@ -5948,8 +7474,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         # Select the artwork
         try:
-            await self._art_api.select_image(content_id, category_id, show)
-
+            if not await self._art_api.select_image(content_id, category_id, show):
+                # False when the TV never answered: a silent channel, or an
+                # artwork it stored but cannot display — a portrait upload
+                # taller than a landscape panel got no answer at all (#389).
+                # Don't claim success (#401).
+                return {"error": "no answer from the TV", "content_id": content_id}
             return {"success": True, "content_id": content_id}
         except Exception as ex:
             self._log.error("Error selecting artwork: %s", ex)
@@ -5973,25 +7503,18 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             return None
 
         try:
-            matte_types, matte_colors = await self._art_api.get_matte_list(
-                include_color=True
-            )
+            matte = await self._art_api.get_matte_list(include_color=True)
         except Exception as ex:  # noqa: BLE001 - never block an upload on this
             self._log.debug("Frame Art: could not read the matte list: %s", ex)
             return None
-
-        def _ids(entries, key: str) -> set[str]:
-            """Names from a matte list, which is dicts on some models, strings
-            on others — the same shape the matte selects handle."""
-            out: set[str] = set()
-            for entry in entries or []:
-                value = entry.get(key) if isinstance(entry, dict) else entry
-                if isinstance(value, str) and value:
-                    out.add(value)
-            return out
-
-        types = _ids(matte_types, "matte_type")
-        colors = _ids(matte_colors, "color")
+        if matte is None:
+            # The TV did not answer — never block an upload that would work.
+            self._log.debug("Frame Art: the TV did not answer get_matte_list")
+            return None
+        matte_types, matte_colors = matte
+        types_list, colors_list = parse_matte_options(matte_types, matte_colors)
+        types = set(types_list)
+        colors = set(colors_list)
         if not types or not colors:
             return None
 
@@ -6055,6 +7578,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 file_type=file_type,
                 hass=self.hass,
                 panel=self._art_panel_size(),
+                rotation=await self._async_art_rotation(),
             )
             if content_id:
                 self._log.info(
@@ -6082,6 +7606,62 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
             self._log.debug("Frame Art: Upload traceback: %s", traceback.format_exc())
             return {"error": str(ex)}
+
+    @callback
+    def _apply_art_folder_sync(self) -> None:
+        """Start, restart or stop folder sync to match the options."""
+        from .art_folder_sync import ArtFolderSync  # noqa: PLC0415 - lazy
+
+        wanted = None
+        folder = (self._get_option(CONF_ART_FOLDER_PATH) or "").strip()
+        if self.hass is not None and self._get_option(CONF_ART_FOLDER_SYNC, False):
+            if folder:
+                wanted = ArtFolderSync(
+                    self.hass,
+                    self,
+                    self._entry_id,
+                    folder=folder,
+                    matte=self._get_option(
+                        CONF_ART_FOLDER_MATTE, DEFAULT_ART_FOLDER_MATTE
+                    ),
+                    portrait_fill=self._get_option(
+                        CONF_ART_FOLDER_PORTRAIT_FILL, DEFAULT_ART_FOLDER_PORTRAIT_FILL
+                    ),
+                    delete_mode=self._get_option(
+                        CONF_ART_FOLDER_DELETE, DEFAULT_ART_FOLDER_DELETE
+                    ),
+                    slideshow=self._get_option(
+                        CONF_ART_FOLDER_SLIDESHOW, DEFAULT_ART_FOLDER_SLIDESHOW
+                    ),
+                    shuffle=self._get_option(CONF_ART_FOLDER_SHUFFLE, True),
+                    interval=self._get_option(
+                        CONF_ART_FOLDER_INTERVAL, DEFAULT_ART_FOLDER_INTERVAL
+                    ),
+                )
+        current = self._art_folder_sync
+        if current is not None and wanted is not None:
+            if current.settings == wanted.settings:
+                return
+        if current is not None:
+            current.async_stop()
+            self._art_folder_sync = None
+        if wanted is not None:
+            self._art_folder_sync = wanted
+            wanted.async_start()
+
+    async def async_art_folder_sync(self, redate_existing: bool = False) -> dict:
+        """Run a folder sync pass now (the service); needs folder sync enabled.
+
+        ``redate_existing``: also re-send art synced before photo dates were
+        sent, so the TV shows when each photo was taken (new content ids).
+        """
+        if self._art_folder_sync is None:
+            return {"error": "Folder sync is not enabled in the options"}
+        if not await self._ensure_frame_tv_check():
+            return {"error": "Frame TV not supported"}
+        if not await self._ensure_tv_awake_for_art():
+            return {"error": "TV unreachable or could not be turned on"}
+        return await self._art_folder_sync.async_sync(redate=redate_existing)
 
     async def async_art_upload_batch(
         self,
@@ -6126,9 +7706,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # Reference = the personal thumbnails already downloaded from the TV.
         dedup_dir = None
         if dedup:
-            dedup_dir = self.hass.config.path(
-                "www", "frame_art", self._entry_id, "personal"
-            )
+            dedup_dir = art_dir(self.hass, self._entry_id, "personal")
 
         result = await self._art_api.upload_batch(
             files,
@@ -6138,6 +7716,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             sidecar_path=sidecar_path,
             dedup_dir=dedup_dir,
             panel=self._art_panel_size(),
+            rotation=await self._async_art_rotation(),
         )
 
         # Reflect the new art and fetch the (delayed) TV-side thumbnails.
@@ -6203,8 +7782,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if not content_id.startswith("MY"):
             return {"error": "Can only delete user-uploaded content (MY-*)"}
         try:
-            await self._art_api.delete(content_id)
-
+            confirmed = await self._art_api.delete(content_id)
+            if not confirmed:
+                # delete() is False when the TV never confirmed the removal
+                # (a silent channel or its cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {"success": True}
         except Exception as ex:
             self._log.error("Error deleting artwork: %s", ex)
@@ -6216,9 +7798,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         """Get thumbnail for a specific piece of artwork.
 
         If save_to_file is True, saves the thumbnail to:
-        - /config/www/frame_art/personal/ for user-uploaded images (MY_F*)
-        - /config/www/frame_art/store/ for Samsung Art Store images (SAM-*)
-        - /config/www/frame_art/other/ for other content types
+        - <private Frame Art folder>/personal/ for user-uploaded images (MY_F*)
+        - <private Frame Art folder>/store/ for Samsung Art Store images (SAM-*)
+        - <private Frame Art folder>/other/ for other content types
 
         If force_download is False, checks if file already exists before downloading.
         """
@@ -6240,7 +7822,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 subdir = "other"
 
             # Create directory path
-            www_path = self.hass.config.path("www", "frame_art", self._entry_id, subdir)
+            www_path = art_dir(self.hass, self._entry_id, subdir)
             file_name = f"{content_id.replace(':', '_')}.jpg"
             file_path = os.path.join(www_path, file_name)
 
@@ -6253,13 +7835,15 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 file_exists = await self.hass.async_add_executor_job(_check_file_exists)
 
                 if file_exists:
-                    self._log.info(
+                    self._log.debug(
                         "Thumbnail already exists for %s, skipping download", content_id
                     )
                     result = {
                         "service": "art_get_thumbnail",
                         "content_id": content_id,
-                        "thumbnail_url": f"/local/frame_art/{self._entry_id}/{subdir}/{file_name}",
+                        "thumbnail_url": art_url(
+                            self.hass, self._entry_id, f"{subdir}/{file_name}"
+                        ),
                         "thumbnail_path": file_path,
                         "subdirectory": subdir,
                         "cached": True,
@@ -6336,8 +7920,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                         )
 
                         # Add URL to result
-                        result["thumbnail_url"] = (
-                            f"/local/frame_art/{self._entry_id}/{subdir}/{file_name}"
+                        result["thumbnail_url"] = art_url(
+                            self.hass, self._entry_id, f"{subdir}/{file_name}"
                         )
                         result["thumbnail_path"] = file_path
                         result["subdirectory"] = subdir
@@ -6395,7 +7979,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         # Determine which directories to clean
         dirs_to_clean = []
-        base_path = self.hass.config.path("www", "frame_art", self._entry_id)
+        base_path = art_dir(self.hass, self._entry_id)
 
         if favorites_only:
             # Favorites are typically SAM-* (store) images
@@ -6491,9 +8075,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         - All artworks (if no filters specified)
 
         Saves thumbnails to organized subdirectories:
-        - /config/www/frame_art/personal/ for user-uploaded images (MY_F*)
-        - /config/www/frame_art/store/ for Samsung Art Store images (SAM-*)
-        - /config/www/frame_art/other/ for other content types
+        - <private Frame Art folder>/personal/ for user-uploaded images (MY_F*)
+        - <private Frame Art folder>/store/ for Samsung Art Store images (SAM-*)
+        - <private Frame Art folder>/other/ for other content types
 
         If force_download=False, skips files that already exist.
         If cleanup_orphans=True, removes local files not in the current artwork list.
@@ -6732,14 +8316,25 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._store_art_result(result)
             return result
 
-    async def async_art_set_brightness(self, brightness: int) -> dict:
+    async def async_art_set_brightness(
+        self, brightness: int, wake: bool = True
+    ) -> dict:
         """Set Art Mode brightness.
 
         Accepts brightness 0-100 from UI and converts to TV's 1-10 scale.
+        ``wake`` false leaves a TV that is not showing Art Mode alone, as in
+        ``async_art_select_image``.
         """
         if not await self._ensure_frame_tv_check():
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
+
+        if not wake and self._art_mode_is_on() is not True:
+            self._log.debug(
+                "Frame Art: not setting the brightness — Art Mode is not on and "
+                "wake is off"
+            )
+            return {"skipped": True, "reason": "art_mode_off"}
 
         # Ensure TV is on and in Art Mode
         if not await self._ensure_art_mode_ready():
@@ -6767,7 +8362,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 brightness,
                 tv_brightness,
             )
-            await self._art_api.set_brightness(tv_brightness)
+            if not await self._art_api.set_brightness(tv_brightness):
+                # False when the TV never answered (a silent channel or its
+                # cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {
                 "success": True,
                 "brightness_ui": brightness,
@@ -6798,14 +8396,24 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log.error("Error getting brightness: %s", ex)
             return {"error": str(ex)}
 
-    async def async_art_set_color_temperature(self, color_temperature: int) -> dict:
+    async def async_art_set_color_temperature(
+        self, color_temperature: int, wake: bool = True
+    ) -> dict:
         """Set Art Mode color temperature.
 
         Accepts -5 to +5 (negative = warmer, 0 = neutral, positive = cooler).
+        ``wake`` false leaves a TV that is not showing Art Mode alone.
         """
         if not await self._ensure_frame_tv_check():
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
+
+        if not wake and self._art_mode_is_on() is not True:
+            self._log.debug(
+                "Frame Art: not setting the colour temperature — Art Mode is "
+                "not on and wake is off"
+            )
+            return {"skipped": True, "reason": "art_mode_off"}
 
         # Ensure TV is on and in Art Mode
         if not await self._ensure_art_mode_ready():
@@ -6815,7 +8423,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log.debug(
                 "Frame Art: Setting color temperature to %d", color_temperature
             )
-            await self._art_api.set_color_temperature(color_temperature)
+            if not await self._art_api.set_color_temperature(color_temperature):
+                # False when the TV never answered (a silent channel or its
+                # cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {
                 "success": True,
                 "color_temperature": color_temperature,
@@ -6847,18 +8458,32 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self,
         content_id: str,
         matte_id: str,
+        wake: bool = True,
     ) -> dict:
-        """Change the matte/frame style for artwork."""
+        """Change the matte/frame style for artwork.
+
+        ``wake`` false leaves a TV that is not showing Art Mode alone.
+        """
         if not await self._ensure_frame_tv_check():
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
+
+        if not wake and self._art_mode_is_on() is not True:
+            self._log.debug(
+                "Frame Art: not changing the matte — Art Mode is not on and "
+                "wake is off"
+            )
+            return {"skipped": True, "reason": "art_mode_off"}
 
         # Ensure TV is on and in Art Mode
         if not await self._ensure_art_mode_ready():
             return {"error": "Failed to turn on TV"}
 
         try:
-            await self._art_api.change_matte(content_id, matte_id)
+            if not await self._art_api.change_matte(content_id, matte_id):
+                # False when the TV never answered (a silent channel or its
+                # cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {"success": True}
         except Exception as ex:
             self._log.error("Error changing matte: %s", ex)
@@ -6874,7 +8499,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
         try:
-            await self._art_api.set_photo_filter(content_id, filter_id)
+            if not await self._art_api.set_photo_filter(content_id, filter_id):
+                # False when the TV never answered (a silent channel or its
+                # cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {"success": True}
         except Exception as ex:
             self._log.error("Error setting photo filter: %s", ex)
@@ -6899,9 +8527,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
         try:
-            matte_types, matte_colors = await self._art_api.get_matte_list(
-                include_color=True
-            )
+            matte = await self._art_api.get_matte_list(include_color=True)
+            if matte is None:
+                return {"error": "The TV did not answer get_matte_list"}
+            matte_types, matte_colors = matte
             result = {"matte_types": matte_types, "matte_colors": matte_colors}
             self._log.info(
                 "%s - Available matte types: %s | Available matte colors: %s",
@@ -7016,6 +8645,85 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._store_art_result(result)
             return result
 
+    async def async_art_recover(self, delay: float = 6.0) -> dict:
+        """Press KEY_POWER once to revive a wedged Art Mode channel (#12).
+
+        On some Frames the art app stops answering: the socket still connects
+        but ``ms.channel.ready`` never arrives and every art request times out.
+        No socket-level recovery revives a crashed app, and ``art_restart_app``
+        (``ms.application.stop``/``start``) does nothing on 2020 models — only a
+        short KEY_POWER, or opening the app by hand, brings it back. This is for
+        TVs that have no other way to reach Art Mode (no IP Control paired).
+
+        KEY_POWER *toggles* Art Mode on a Frame, so pressing it while the TV is
+        already in Art Mode turns the panel off. This therefore refuses when
+        Art Mode is confirmed on, and when the TV is off (where the press would
+        power it on instead): it is meant for "TV on, not in art, art channel
+        stuck". It presses once with a short cooldown, waits ``delay`` seconds,
+        then reports whether Art Mode came back.
+        """
+        result: dict[str, Any] = {"service": "art_recover", "delay": delay}
+        if not await self._ensure_frame_tv_check():
+            result["error"] = "Frame TV not supported"
+            self._store_art_result(result)
+            return result
+        if self.state != STATE_ON:
+            result["error"] = (
+                "The TV is off — turn it on first. This only unsticks a wedged "
+                "art channel on a powered TV; it will not power the TV on."
+            )
+            self._store_art_result(result)
+            return result
+        if self._art_mode_is_on() is True:
+            result["error"] = (
+                "The TV is already in Art Mode; a KEY_POWER would turn the "
+                "panel off, so it was not sent."
+            )
+            self._store_art_result(result)
+            return result
+        now = time.monotonic()
+        if now < getattr(self, "_art_recover_cooldown_until", 0.0):
+            result["error"] = (
+                "Art recover was used moments ago; wait a few seconds before "
+                "retrying so the TV can settle."
+            )
+            self._store_art_result(result)
+            return result
+        self._art_recover_cooldown_until = now + 15.0
+
+        sent = await self.async_send_command("KEY_POWER")
+        result["key_power_sent"] = bool(sent)
+        if not sent:
+            result["error"] = (
+                "KEY_POWER could not be sent — the TV's control channel is "
+                "down or dropped the command."
+            )
+            self._store_art_result(result)
+            return result
+
+        # Drop the stale art socket so the readback opens a fresh one to the
+        # revived app instead of waiting out the dead one's timeouts.
+        try:
+            await self._art_api.close()
+        except Exception as ex:  # noqa: BLE001 - reported, never fatal
+            self._log.debug("Could not close the art socket: %s", ex)
+            result["art_socket_close_failed"] = str(ex)
+
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        recovered = self._art_mode_is_on() is True
+        result["art_mode_on"] = recovered
+        result["recovered"] = recovered
+        if not recovered:
+            result["note"] = (
+                "KEY_POWER was sent but Art Mode is not confirmed yet: give the "
+                "TV a few more seconds, or the stuck channel may not have been "
+                "the art app. Check the Frame Art sensor."
+            )
+        self._store_art_result(result)
+        return result
+
     async def async_art_set_favourite(
         self,
         content_id: str,
@@ -7026,7 +8734,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
         try:
-            await self._art_api.set_favourite(content_id, status)
+            confirmed = await self._art_api.set_favourite(content_id, status)
+            if not confirmed:
+                # set_favourite returns False/None when the TV never confirmed
+                # (a silent channel or its cooldown): don't claim success (#401).
+                return {"error": "no answer from the TV"}
             return {"success": True}
         except Exception as ex:
             self._log.error("Error setting favourite status: %s", ex)
@@ -7050,8 +8762,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self,
         duration_minutes: int,
         shuffle: bool,
-        category_id: int,
-    ) -> None:
+        category_id: int | str,
+        sub_category_id: str | None = None,
+    ) -> bool:
         """Route a slideshow SET call to whichever API the TV speaks.
 
         Called by both art_set_slideshow and art_set_auto_rotation —
@@ -7059,94 +8772,152 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         feature; the integration just sends the request to the
         endpoint the TV actually responds to (detected and persisted
         by the coordinator).
+
+        Returns whether the TV acknowledged the request.
         """
         active_api = self._get_active_slideshow_api()
         self._log.debug(
             "Frame Art: routing slideshow set via %r API "
-            "(duration=%d min, shuffle=%s, category=%d)",
+            "(duration=%d min, shuffle=%s, category=%s, sub_category=%s)",
             active_api,
             duration_minutes,
             shuffle,
             category_id,
+            sub_category_id,
         )
         if active_api == "auto_rotation":
-            await self._art_api.set_auto_rotation_status(
-                duration_minutes, shuffle, category_id
+            return await self._art_api.set_auto_rotation_status(
+                duration_minutes, shuffle, category_id, sub_category_id
             )
-        else:
-            await self._art_api.set_slideshow_status(
-                duration_minutes, shuffle, category_id
-            )
+        return await self._art_api.set_slideshow_status(
+            duration_minutes, shuffle, category_id, sub_category_id
+        )
+
+    async def _get_slideshow_via_active_api(self) -> dict | None:
+        """Read the slideshow status back from whichever API the TV speaks."""
+        if self._get_active_slideshow_api() == "auto_rotation":
+            return await self._art_api.get_auto_rotation_status()
+        return await self._art_api.get_slideshow_status()
 
     async def async_art_set_slideshow(
         self,
         duration: str,
         shuffle: bool = True,
-        category_id: int = 2,
+        category_id: int | str = 2,
+        sub_category_id: str | None = None,
+        wake: bool = True,
     ) -> dict:
         """Configure slideshow settings.
 
         Duration accepts the named presets '3min', '15min', '1h', '12h',
         '1d', '7d', or any other integer-coercible string representing
-        minutes (e.g. '30', '30min', '180'). The set of durations the
-        TV actually supports varies by Frame model and firmware — values
-        outside the TV's supported set may be silently ignored by the TV.
+        minutes (e.g. '30', '30min', '180'); '0' or 'off' stops the
+        slideshow. The set of durations the TV actually supports varies
+        by Frame model and firmware — values outside the TV's supported
+        set may be silently ignored by the TV.
+
+        ``category_id`` is either a My Collection number (2 = My Photos,
+        4 = Favourites, 8 = purchased/Store) or a full Art-app category
+        id — together with ``sub_category_id`` that plays an Art Store
+        collection, which is what the TV's own "Display All" does.
 
         The request is routed to ``slideshow_status`` or
         ``auto_rotation_status`` depending on what the coordinator
-        detected the TV listens to.
+        detected the TV listens to. The response carries the status the
+        TV reports after the write, so a request the TV accepted but did
+        not apply is visible to the caller.
+
+        ``wake`` false leaves a TV that is not showing Art Mode alone: the
+        request otherwise powers it on and writes artModeOn. An automation
+        that re-applied the slideshow after power-on did that to a 2025 Frame
+        showing an app, and the TV left the app.
         """
         if not await self._ensure_frame_tv_check():
             self._log.warning("Frame TV art mode is not supported on this device")
             return {"error": "Frame TV not supported"}
 
-        # Convert string duration to minutes
-        duration_map = {
-            "3min": 3,
-            "15min": 15,
-            "1h": 60,
-            "12h": 720,
-            "1d": 1440,
-            "7d": 10080,
-        }
-
-        duration_minutes = duration_map.get(duration)
+        duration_minutes = _parse_slideshow_duration(duration)
         if duration_minutes is None:
-            # Try to parse as integer for backwards compatibility
-            try:
-                duration_minutes = int(duration)
-            except (ValueError, TypeError):
-                return {
-                    "error": (
-                        f"Invalid duration: {duration!r}. "
-                        "Use one of the presets (3min, 15min, 1h, 12h, 1d, 7d) "
-                        "or an integer number of minutes."
-                    )
-                }
+            return {
+                "error": (
+                    f"Invalid duration: {duration!r}. "
+                    "Use one of the presets (3min, 15min, 1h, 12h, 1d, 7d), "
+                    "an integer number of minutes, or 'off'."
+                )
+            }
+
+        if not wake and self._art_mode_is_on() is not True:
+            self._log.debug(
+                "Frame Art: not setting the slideshow — Art Mode is not on and "
+                "wake is off"
+            )
+            return {"skipped": True, "reason": "art_mode_off"}
 
         # Ensure TV is on and in Art Mode
         if not await self._ensure_art_mode_ready():
             return {"error": "Failed to turn on TV"}
 
         try:
-            await self._set_slideshow_via_active_api(
-                duration_minutes, shuffle, category_id
+            acknowledged = await self._set_slideshow_via_active_api(
+                duration_minutes, shuffle, category_id, sub_category_id
             )
-            return {
-                "success": True,
-                "duration": duration,
-                "duration_minutes": duration_minutes,
-                "api": self._get_active_slideshow_api(),
-            }
         except Exception as ex:
             self._log.error("Error setting slideshow: %s", ex)
             return {"error": str(ex)}
+
+        if not acknowledged:
+            return {
+                "error": (
+                    "The TV refused or did not acknowledge the slideshow "
+                    "request (see the log)"
+                ),
+                "api": self._get_active_slideshow_api(),
+            }
+
+        result = {
+            "success": True,
+            "duration": duration,
+            "duration_minutes": duration_minutes,
+            "api": self._get_active_slideshow_api(),
+        }
+        try:
+            status = await self._get_slideshow_via_active_api()
+        except Exception as ex:  # noqa: BLE001 - the write already succeeded
+            self._log.debug("Frame Art: slideshow read-back failed: %s", ex)
+            status = None
+        if isinstance(status, dict):
+            result["status"] = {
+                key: status[key]
+                for key in ("value", "category_id", "sub_category_id", "type")
+                if key in status
+            }
+            kept = _slideshow_duration_kept(duration_minutes, status.get("value"))
+            if kept is not None:
+                # Measured on a 2023 Frame (QE32LS03C): any duration outside
+                # 3, 15, 60, 720, 1440 and 10080 min is answered without an
+                # error and the TV keeps its previous interval.
+                self._log.warning(
+                    "Frame Art: the TV kept its slideshow interval at %s min "
+                    "instead of %s min; this Frame only accepts some durations "
+                    "(3min, 15min, 1h, 12h, 1d, 7d)",
+                    kept,
+                    duration_minutes,
+                )
+                del result["success"]
+                result["error"] = (
+                    f"The TV kept the slideshow interval at {kept} min instead "
+                    f"of {duration_minutes} min: it only accepts some durations "
+                    "(3min, 15min, 1h, 12h, 1d, 7d)"
+                )
+        return result
 
     async def async_art_set_auto_rotation(
         self,
         duration: str,
         shuffle: bool = True,
-        category_id: int = 2,
+        category_id: int | str = 2,
+        sub_category_id: str | None = None,
+        wake: bool = True,
     ) -> dict:
         """Configure auto rotation settings.
 
@@ -7155,55 +8926,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         feature. The integration routes the request to whichever
         underlying Samsung API the TV responds to
         (``slideshow_status`` or ``auto_rotation_status``).
-
-        Duration accepts the named presets '3min', '15min', '1h', '12h',
-        '1d', '7d', or any other integer-coercible string representing
-        minutes (e.g. '30', '30min', '180').
         """
-        if not await self._ensure_frame_tv_check():
-            self._log.warning("Frame TV art mode is not supported on this device")
-            return {"error": "Frame TV not supported"}
-
-        # Convert string duration to minutes
-        duration_map = {
-            "3min": 3,
-            "15min": 15,
-            "1h": 60,
-            "12h": 720,
-            "1d": 1440,
-            "7d": 10080,
-        }
-
-        duration_minutes = duration_map.get(duration)
-        if duration_minutes is None:
-            try:
-                duration_minutes = int(duration)
-            except (ValueError, TypeError):
-                return {
-                    "error": (
-                        f"Invalid duration: {duration!r}. "
-                        "Use one of the presets (3min, 15min, 1h, 12h, 1d, 7d) "
-                        "or an integer number of minutes."
-                    )
-                }
-
-        # Ensure TV is on and in Art Mode
-        if not await self._ensure_art_mode_ready():
-            return {"error": "Failed to turn on TV"}
-
-        try:
-            await self._set_slideshow_via_active_api(
-                duration_minutes, shuffle, category_id
-            )
-            return {
-                "success": True,
-                "duration": duration,
-                "duration_minutes": duration_minutes,
-                "api": self._get_active_slideshow_api(),
-            }
-        except Exception as ex:
-            self._log.error("Error setting auto rotation: %s", ex)
-            return {"error": str(ex)}
+        return await self.async_art_set_slideshow(
+            duration, shuffle, category_id, sub_category_id, wake
+        )
 
     async def _async_switch_entity(self, power_on: bool):
         """Switch on/off related configure HA entity."""
