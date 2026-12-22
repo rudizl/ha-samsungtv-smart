@@ -112,6 +112,12 @@ from .art_mode_guard import (
     guard_for,
     settle_after_source_switch,
 )
+from .browser_notify import (
+    REASON_NOT_PAIRED,
+    REASON_REFUSED,
+    clear_browser_url_notice,
+    notify_browser_url_not_passed,
+)
 from .const import (
     ART_APP_ID,
     ATTR_ART_PICTURE_MODE,
@@ -193,6 +199,7 @@ from .const import (
     DATA_IP_CONTROL_STATE_COORDINATOR,
     DATA_MOBILEBFF,
     DATA_OPTIONS,
+    DATA_ST_STATUS,
     DEFAULT_APP,
     DEFAULT_ART_FOLDER_DELETE,
     DEFAULT_ART_FOLDER_INTERVAL,
@@ -305,6 +312,15 @@ class _SkipPowerOn(Exception):
 
 
 CMD_OPEN_BROWSER = "open_browser"
+# The TV browser's web-app ids, newest first: a 2025 Frame Pro on Tizen 10
+# (#525), 2023-2024 Frames on Tizen 9, an older Smart Hub id. The REST status
+# read answers 404 for an id the TV does not have. org.tizen.browser is the
+# alias the REST launch also accepts, although its status read answers 404
+# even while the browser runs.
+BROWSER_APP_IDS = ("3202406035883", "3202010022079", "3201907018784")
+BROWSER_APP_ALIAS = "org.tizen.browser"
+# Seconds the remote's browser launch gets to bring the browser up.
+BROWSER_SHOW_DELAY = 3
 CMD_RUN_APP = "run_app"
 CMD_RUN_APP_REMOTE = "run_app_remote"
 CMD_RUN_APP_REST = "run_app_rest"
@@ -3982,6 +3998,12 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         self._st_last_exc = None
         self._clear_st_account_error()
+        # Let the power coordinator reuse this status read (same device).
+        hass_data = getattr(self.hass, "data", None) or {}
+        if isinstance(
+            entry_data := hass_data.get(DOMAIN, {}).get(self._entry_id), dict
+        ):
+            entry_data[DATA_ST_STATUS] = self._st
         # When this cloud reading was taken. Like the IP Control snapshots and
         # device_info, the SmartThings state describes the TV as of the moment
         # the cloud answered, so _art_mode_is_on() can weigh an art_mode_changed
@@ -5638,8 +5660,16 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self.send_command("KEY_REWIND")
 
     async def _async_open_browser(self, url: str) -> bool:
-        """Open URL using IP Control, falling back to WebSocket."""
+        """Open URL using IP Control, falling back to the remote's launch.
 
+        Only IP Control (``directAccessControl`` / ``webBrowser``) hands the
+        URL to the browser on current sets. The remote's ``ed.apps.launch``
+        with the URL is still sent, as older sets load the URL that way, but
+        on 2023-2025 Frames it opens nothing (measured, #525). When it did not
+        bring the browser up, the browser is opened on its home page over the
+        REST API and a notification says why the URL could not be passed.
+        """
+        reason, detail = REASON_NOT_PAIRED, None
         ip_client = self._get_ip_control_client()
 
         if ip_client is not None:
@@ -5654,16 +5684,86 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                     "report which URL it actually opened",
                     url,
                 )
+                clear_browser_url_notice(self.hass, self._entry_id)
                 return True
 
             except SamsungIPControlError as ex:
+                reason, detail = REASON_REFUSED, str(ex)
                 self._log.debug(
                     "IP Control browser launch failed (%s); "
-                    "falling back to WebSocket",
+                    "falling back to the remote's launch",
                     ex,
                 )
 
-        return await self.async_send_command(url, CMD_OPEN_BROWSER)
+        _, was_visible = await self._async_browser_app_status()
+        sent = await self.async_send_command(url, CMD_OPEN_BROWSER)
+        await asyncio.sleep(BROWSER_SHOW_DELAY)
+        app_id, visible = await self._async_browser_app_status()
+        if sent and visible and not was_visible:
+            # The remote's launch brought the browser up: an older set that
+            # still takes the URL this way.
+            return True
+
+        opened = visible or await self._async_launch_browser_home(app_id)
+        self._log.warning(
+            "Could not pass %s to the TV browser (%s); %s",
+            url,
+            (
+                "IP Control refused it"
+                if reason == REASON_REFUSED
+                else "IP Control is not paired"
+            ),
+            (
+                "the browser is open on its home page"
+                if opened
+                else "the browser could not be opened either"
+            ),
+        )
+        notify_browser_url_not_passed(
+            self.hass,
+            self._entry_id,
+            self._device_title(),
+            url,
+            reason,
+            detail,
+            opened,
+        )
+        return opened
+
+    async def _async_browser_app_status(self) -> tuple[str | None, bool]:
+        """The browser web-app id this TV has, and whether it is on screen.
+
+        Read over the REST API; ``(None, False)`` when no known id answers
+        (the TV is off, or it has another browser id).
+        """
+        cached = getattr(self, "_browser_app_id", None)
+        candidates = (cached,) if cached else BROWSER_APP_IDS
+        for app_id in candidates:
+            try:
+                status = await self._rest_api.async_rest_app_status(app_id)
+            except Exception as ex:  # noqa: BLE001
+                self._log.debug("Browser %s status not readable: %s", app_id, ex)
+                continue
+            if isinstance(status, dict) and status.get("id") == app_id:
+                self._browser_app_id = app_id
+                return app_id, status.get("visible") is True
+        if cached:
+            # The cached id no longer answers (a firmware update): look again.
+            self._browser_app_id = None
+            return await self._async_browser_app_status()
+        return None, False
+
+    async def _async_launch_browser_home(self, app_id: str | None) -> bool:
+        """Open the browser without a URL over the REST API; True when it ran."""
+        for target in (*((app_id,) if app_id else ()), BROWSER_APP_ALIAS):
+            try:
+                result = await self._rest_api.async_rest_app_run(target)
+            except Exception as ex:  # noqa: BLE001
+                self._log.debug("Browser %s REST launch failed: %s", target, ex)
+                continue
+            if result is True:
+                return True
+        return False
 
     async def _async_ip_control_source(
         self, source_key: str, *, verify: bool = False
@@ -7499,7 +7599,11 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         read — an unreachable list must never block an upload that would have
         worked.
         """
-        if not matte_id or matte_id == "none":
+        # The TV itself reports some ids upper-cased (get_current_artwork and
+        # the slideshow list return "NONE" or "SHADOWBOX_POLAR" next to
+        # "shadowbox_black"), so an id copied from those attributes must not be
+        # refused: compare case-insensitively against the lower-cased lists.
+        if not matte_id or matte_id.lower() == "none":
             return None
 
         try:
@@ -7518,7 +7622,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         if not types or not colors:
             return None
 
-        matte_type, _, matte_color = matte_id.partition("_")
+        matte_type, _, matte_color = matte_id.lower().partition("_")
         unknown = []
         if matte_type not in types:
             unknown.append(f"type '{matte_type}' (this TV has: {sorted(types)})")
@@ -8321,7 +8425,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     ) -> dict:
         """Set Art Mode brightness.
 
-        Accepts brightness 0-100 from UI and converts to TV's 1-10 scale.
+        Accepts brightness 0-100 from UI and converts to TV's 0-10 scale.
         ``wake`` false leaves a TV that is not showing Art Mode alone, as in
         ``async_art_select_image``.
         """
@@ -8341,17 +8445,10 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             return {"error": "Failed to turn on TV"}
 
         try:
-            # Convert 0-100 scale to 1-10 scale for the TV API
-            # 0-10 -> 1, 11-20 -> 2, ..., 91-100 -> 10
-            tv_brightness = max(
-                1,
-                min(
-                    10,
-                    (brightness // 10)
-                    + (1 if brightness % 10 > 0 or brightness == 0 else 0),
-                ),
-            )
-            # Simpler: map 0->1, 10->1, 20->2, ..., 100->10
+            # 0-100 from the UI to the TV's 0-10 scale: 0 -> 0, 10 -> 1, ...,
+            # 100 -> 10. 0 is the TV's own minimum (reported min "0", and
+            # accepted by set_brightness on a 2023 Frame); any other value
+            # rounds to at least 1 so a small slider move is not read as 0.
             if brightness == 0:
                 tv_brightness = 0
             else:
@@ -8378,7 +8475,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
     async def async_art_get_brightness(self) -> dict:
         """Get Art Mode brightness.
 
-        Returns brightness in both TV scale (1-10) and UI scale (0-100).
+        Returns brightness in both TV scale (0-10) and UI scale (0-100).
         """
         if not await self._ensure_frame_tv_check():
             self._log.warning("Frame TV art mode is not supported on this device")
@@ -8389,7 +8486,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             tv_value = result.get("value") if isinstance(result, dict) else result
             if tv_value is not None:
                 tv_value = int(tv_value)
-            # Convert TV's 1-10 scale to 0-100 for UI
+            # Convert TV's 0-10 scale to 0-100 for UI
             ui_brightness = tv_value * 10 if tv_value is not None else None
             return {"brightness_tv": tv_value, "brightness_ui": ui_brightness}
         except Exception as ex:

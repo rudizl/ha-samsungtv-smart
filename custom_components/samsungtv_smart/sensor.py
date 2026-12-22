@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -71,6 +72,7 @@ from .const import (
     DATA_IP_CONTROL_STATE_COORDINATOR,
     DATA_MOBILEBFF,
     DATA_ST_POWER,
+    DATA_ST_STATUS,
     DEFAULT_CONTENT_LIST_INTERVAL,
     DEFAULT_IP_CONTROL_POLL_INTERVAL,
     DEFAULT_PORT,
@@ -505,6 +507,7 @@ async def async_setup_entry(  # noqa: C901
             # refresh — so drop the cached count rather than guess which
             # broadcast resized the library.
             coordinator.invalidate_artwork_count()
+            coordinator.apply_rotation_broadcast()
             hass.async_create_task(coordinator.async_request_refresh())
 
         art_api.register_art_content_callback(_on_art_content)
@@ -864,6 +867,16 @@ class FrameArtCoordinator(DataUpdateCoordinator):
         """
         self._artwork_count_at = None
         self._art_extras_at = None
+
+    def apply_rotation_broadcast(self) -> None:
+        """Take the orientation a rotation_changed broadcast carries.
+
+        get_current_rotation is asked in Art Mode only, so outside it this is
+        the only way the sensor can follow a TV on a rotating mount. It costs
+        no request. In Art Mode the refresh that follows still reads the TV.
+        """
+        if (rotation := self._art_api.take_rotation_broadcast()) is not None:
+            self._art_rotation = rotation
 
     async def _refresh_art_extras(self) -> None:
         """Re-read the art-app extras when the throttle window has expired."""
@@ -2148,8 +2161,8 @@ class FrameArtFolderSensor(SensorEntity):
 class FrameArtOrientationSensor(ChangedCoordinatorEntity, SensorEntity):
     """Panel orientation reported by the art-app (landscape / portrait).
 
-    Read with get_current_rotation by the Frame Art coordinator; a
-    rotation_changed broadcast forces a re-read.
+    Read with get_current_rotation by the Frame Art coordinator in Art Mode,
+    and taken from the rotation_changed broadcast whenever the TV sends one.
     """
 
     _attr_has_entity_name = True
@@ -2589,9 +2602,11 @@ class SamsungTVAmbientLightSensor(SensorEntity):
     The TV reports a ``LUXL`` index in its display registers (0 in the dark,
     higher in a lit room). It is a device-specific level, NOT lux, so the
     sensor carries no unit or device class. Local only, no SmartThings; the
-    value comes from the MobileBFF channel, which exists only while the TV is
-    in normal viewing (not off, not Art Mode). Opt-in, diagnostic, because the
-    scale is undocumented and not every model reports it.
+    value comes from the MobileBFF channel, so it is live whenever the TV is on,
+    Art Mode included (seen on a 2024 Frame), and unavailable while it is off.
+    Diagnostic, because the scale is undocumented and not every model reports
+    it; enabled by default, and simply unavailable on a TV that never reports
+    the field.
     """
 
     _attr_has_entity_name = True
@@ -2599,7 +2614,6 @@ class SamsungTVAmbientLightSensor(SensorEntity):
     _attr_icon = "mdi:brightness-6"
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_entity_registry_enabled_default = False
     _attr_should_poll = True
 
     def __init__(
@@ -2618,12 +2632,54 @@ class SamsungTVAmbientLightSensor(SensorEntity):
             identifiers={(DOMAIN, device_unique_id)},
             name=device_name,
         )
+        self._unsub: Callable[[], None] | None = None
+        self._listening: object | None = None
 
     @property
     def _client(self):
         """The MobileBFF client, created by the select platform, or None."""
         data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
         return data.get(DATA_MOBILEBFF) if isinstance(data, dict) else None
+
+    def _ensure_listener(self) -> None:
+        """Attach to the client's push listener once it exists.
+
+        The MobileBFF client is created by the select platform, possibly after
+        this entity, so this runs at setup and again on each poll until the
+        client appears — then the TV's pushes update the sensor at once instead
+        of waiting for the next poll.
+        """
+        client = self._client
+        if client is self._listening:
+            return
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+        self._listening = client
+        if client is not None:
+            self._unsub = client.add_listener(self._pushed)
+
+    @callback
+    def _pushed(self) -> None:
+        """A register push arrived: reflect the new level immediately."""
+        self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        """Attach to the push listener as soon as the entity is added."""
+        await super().async_added_to_hass()
+        self._ensure_listener()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Detach from the push listener."""
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+        self._listening = None
+        await super().async_will_remove_from_hass()
+
+    async def async_update(self) -> None:
+        """Backstop poll; also (re)attach the listener if the client appeared."""
+        self._ensure_listener()
 
     @property
     def available(self) -> bool:
@@ -2953,6 +3009,27 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
                 self._st_retry_failures
             )
 
+    def _shared_status(self) -> dict | None:
+        """The media player's status read of this device, if recent enough.
+
+        The media player polls the same SmartThings device at the same cadence,
+        so a second get_device_status here only doubled the cloud calls. Reuse
+        its read when it is younger than one coordinator cycle; otherwise (the
+        media player's read failed, or it is not polling) read it ourselves.
+        """
+        hass_data = getattr(self.hass, "data", None) or {}
+        entry_data = hass_data.get(DOMAIN, {}).get(self._entry.entry_id)
+        st_tv = entry_data.get(DATA_ST_STATUS) if isinstance(entry_data, dict) else None
+        if st_tv is None or getattr(st_tv, "device_id", None) != self.device_id:
+            return None
+        components = getattr(st_tv, "last_status", None)
+        if not isinstance(components, dict) or not components:
+            return None
+        age = time.monotonic() - getattr(st_tv, "last_status_at", 0.0)
+        if age > _power_update_interval(self._entry).total_seconds():
+            return None
+        return components
+
     async def _async_update_data(self) -> dict:
         """Fetch the powerConsumption dict once, or keep last values."""
         # Local WS is primary: while the TV is truly off (not showing Art),
@@ -3005,22 +3082,26 @@ class SmartThingsPowerCoordinator(DataUpdateCoordinator):
             # On, and SmartThings is asked only at power-on (#490): keep the
             # values read then.
             return self.data or {}
-        st_client = await self._get_st_client()
-        if not st_client:
-            self._st_power_read_failed(read_once)
-            return self.data or {}
-        self._st_last_poll = time.monotonic()
-        try:
-            components = await st_client.get_device_status(self.device_id)
-        except Exception as ex:  # pylint: disable=broad-except
-            # Keep last values instead of marking every energy sensor
-            # unavailable on a transient cloud hiccup.
-            kind = classify_st_error(ex)
-            if (seconds := backoff_for(kind)) is not None:
-                set_st_backoff(self.hass, self._entry.entry_id, seconds)
-            self.logger.debug("Power consumption read failed (%s): %s", kind, ex)
-            self._st_power_read_failed(read_once)
-            return self.data or {}
+        if (components := self._shared_status()) is not None:
+            # The media player read this device less than a cycle ago.
+            self._st_last_poll = time.monotonic()
+        else:
+            st_client = await self._get_st_client()
+            if not st_client:
+                self._st_power_read_failed(read_once)
+                return self.data or {}
+            self._st_last_poll = time.monotonic()
+            try:
+                components = await st_client.get_device_status(self.device_id)
+            except Exception as ex:  # pylint: disable=broad-except
+                # Keep last values instead of marking every energy sensor
+                # unavailable on a transient cloud hiccup.
+                kind = classify_st_error(ex)
+                if (seconds := backoff_for(kind)) is not None:
+                    set_st_backoff(self.hass, self._entry.entry_id, seconds)
+                self.logger.debug("Power consumption read failed (%s): %s", kind, ex)
+                self._st_power_read_failed(read_once)
+                return self.data or {}
         self._st_retry_failures = 0
         if read_once:
             self._st_read_pending = False
@@ -3412,7 +3493,15 @@ class IPControlStateCoordinator(DataUpdateCoordinator):
             # of them means something is actually wrong.
             self._transient_read_failures += 1
             if self._transient_read_failures < IP_CONTROL_READ_TRANSIENT_TOLERANCE:
-                self._log.warning(
+                # A single refusal that the next cycle clears is routine (seen
+                # every 20 min on a Frame whose Art Mode an automation pokes):
+                # debug. From the second one in a row it is worth a WARNING.
+                log = (
+                    self._log.warning
+                    if self._transient_read_failures > 1
+                    else self._log.debug
+                )
+                log(
                     "IP Control state read refused (%s) — attempt %d of %d "
                     "tolerated, keeping the previous snapshot",
                     ex,

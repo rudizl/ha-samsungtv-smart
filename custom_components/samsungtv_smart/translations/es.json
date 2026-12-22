@@ -460,7 +460,13 @@
         "name": "Modo de sonido (IP Control)",
         "state": {
           "standard": "Estándar",
-          "amplify": "Amplificar"
+          "amplify": "Amplificar",
+          "externalstandard": "Barra de sonido: Estándar",
+          "external3dsurround": "Barra de sonido: Surround 3D",
+          "externaldtsvirtualx": "Barra de sonido: DTS Virtual:X",
+          "externalbassboost": "Barra de sonido: Bass Boost",
+          "externalgame": "Barra de sonido: Juego",
+          "externaladaptive": "Barra de sonido: Adaptativo"
         }
       },
       "ip_color_tone": {
@@ -565,7 +571,7 @@
         "name": "Energía ahorrada"
       },
       "ambient_light": {
-        "name": "Luz ambiental"
+        "name": "Nivel de luz ambiental"
       }
     },
     "number": {
@@ -788,11 +794,11 @@
     },
     "art_set_brightness": {
       "name": "Definir el brillo del modo Arte",
-      "description": "Define el nivel de brillo de la pantalla en modo Arte. El valor de 0 a 100 se convierte a la escala de 1 a 10 del televisor.",
+      "description": "Define el nivel de brillo de la pantalla en modo Arte. El valor de 0 a 100 se convierte a la escala de 0 a 10 del televisor.",
       "fields": {
         "brightness": {
           "name": "Brillo",
-          "description": "Nivel de brillo (0-100, convertido a la escala de 1 a 10 del televisor)"
+          "description": "Nivel de brillo (0-100, convertido a la escala de 0 a 10 del televisor)"
         },
         "wake": {
           "name": "Encender el televisor",
@@ -802,7 +808,7 @@
     },
     "art_get_brightness": {
       "name": "Obtener el brillo del modo Arte",
-      "description": "Obtiene el nivel de brillo actual de la pantalla en modo Arte. Devuelve tanto la escala del televisor (1-10) como la de la interfaz (0-100)."
+      "description": "Obtiene el nivel de brillo actual de la pantalla en modo Arte. Devuelve tanto la escala del televisor (0-10) como la de la interfaz (0-100)."
     },
     "art_set_color_temperature": {
       "name": "Definir la temperatura de color del modo Arte",
